@@ -100,7 +100,7 @@ def pick_like_sid(
     规则：
       1. 7 天内、该用户**发过言**的会话里取最新；
       2. 没有发言记录 → 7 天内任何活跃会话（戳过/被贴过表情等）取最新；
-      3. 都没有 → `adapter:dm:uid`。
+      3. 都没有 → `adapter:dm:uid`（即使当前不存在，也可能仍可发送）。
 
     Args:
         store: 全局字典 {(adapter_name, uid): {sid: {"ts": float, "spoke": bool}}}。
@@ -111,9 +111,12 @@ def pick_like_sid(
         max_age: 会话新鲜期（秒）。
 
     Returns:
-        会话 ID。
+        会话 ID；operator 无效时返回 `adapter:dm:`（上层会跳过）。
     """
-    uid = str(operator or "")
+    uid = str(operator or "").strip()
+    # "0" / "None" 等不是有效 QQ，统一视为空；上层会在唤醒前拦掉。
+    if uid.lower() in ("0", "none", "null"):
+        uid = ""
     if force_dm or not uid:
         return f"{adapter_name}:dm:{uid}"
 

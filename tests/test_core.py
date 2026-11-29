@@ -348,6 +348,34 @@ class TestNormalizer:
         assert ev.actor == "1001"
         assert ev.extra.get("times") == 3
 
+    def test_profile_like_invalid_operator_is_empty(self):
+        """operator_id 0/None/空串不是有效 QQ，归一化后 actor 为空。"""
+        for bad in (0, None, "", "0", "None"):
+            raw = {
+                "notice_type": "notify",
+                "sub_type": "profile_like",
+                "operator_id": bad,
+                "times": 1,
+                "time": int(time.time()),
+            }
+            ev = normalize_notice(raw, sid="napcat:dm:3003", self_id="3003")
+            assert ev is not None
+            assert ev.etype == E_PROFILE_LIKE_SELF
+            assert ev.actor == "", f"operator_id={bad!r} 应为空"
+
+    def test_profile_like_falls_back_to_user_id(self):
+        """operator_id 无效时继续尝试 user_id，但 0 不算有效。"""
+        raw = {
+            "notice_type": "notify",
+            "sub_type": "profile_like",
+            "operator_id": 0,
+            "user_id": 2002,
+            "times": 1,
+            "time": int(time.time()),
+        }
+        ev = normalize_notice(raw, sid="napcat:dm:3003", self_id="3003")
+        assert ev is not None and ev.actor == "2002"
+
 
 class TestEventStore:
     """事件状态机测试。"""

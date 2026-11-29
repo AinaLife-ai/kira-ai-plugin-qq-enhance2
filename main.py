@@ -39,6 +39,26 @@ from .tools.qq_group_profile import QQGroupProfileTool
 # 数值配置安全转换（用户手改配置 / WebUI 存成字符串时不崩）
 from .qq_core.fmt import safe_int as _safe_int, safe_float as _safe_float
 
+_INVALID_IDS = frozenset({"", "0", "none", "null"})
+
+
+def _valid_qq(value) -> str:
+    """QQ 号归一化：0/None/null/空串都不是有效用户。"""
+    text = str(value or "").strip()
+    return "" if text.lower() in _INVALID_IDS else text
+
+
+def _valid_target_sid(sid) -> bool:
+    """校验 adapter:gm/dm:id，拒绝 None/0/空 的会话。"""
+    parts = str(sid or "").split(":")
+    return (
+        len(parts) == 3
+        and bool(parts[0])
+        and parts[1] in ("gm", "dm")
+        and bool(parts[2])
+        and parts[2].lower() not in _INVALID_IDS
+    )
+
 
 class QQEnhance2Plugin(BasePlugin):
     """QQ增强2 主插件类。"""
@@ -506,7 +526,7 @@ class QQEnhance2Plugin(BasePlugin):
         1. 协议端给了 group_id（部分实现会带）→ 用那个群；
         2. 否则用"这个用户**最后活跃**的会话"（7 天内，群聊/私聊一起比，
            优先取该用户真发过言的会话）；
-        3. 都没有 → 用和他的私聊 `adapter:dm:uid`（至少是个合法会话）。
+        3. 都没有 → 用和他的私聊 `adapter:dm:uid`（即使当前不存在，也可能可发送）。
 
         Args:
             adapter_name: 适配器名。
@@ -674,7 +694,14 @@ class QQEnhance2Plugin(BasePlugin):
             return
 
         group_id = str(raw.get("group_id") or "")
-        sid = event.session.sid if hasattr(event.session, 'sid') else f"napcat:gm:{group_id}"
+        raw_sid = str(getattr(event.session, "sid", "") or "")
+        adapter_name = (
+            (raw_sid.split(":", 1)[0] if ":" in raw_sid else "")
+            or str(getattr(getattr(event, "adapter", None), "name", "") or "")
+        )
+        sid = raw_sid or (
+            f"{adapter_name}:gm:{group_id}" if group_id else f"{adapter_name}:dm:"
+        )
 
         # 记住群名：唤醒事件是我们自己构造的 KiraMessageEvent，框架不会帮查群名，
         # 不缓存的话 LLM 每轮看到 `[group_name: None group_id: 188395693 ...]`。
@@ -686,7 +713,6 @@ class QQEnhance2Plugin(BasePlugin):
 
         # 多号部署：按事件所属适配器取该号的 self_id
         # （否则会用第一个号的身份判断"是否自己"，导致 group_ban/poke 误判）
-        adapter_name = sid.split(":", 1)[0] if ":" in sid else ""
         cur_self_id = self._self_id_for_event(adapter_name, event)
 
         qq_event = normalize_notice(
@@ -775,7 +801,27 @@ class QQEnhance2Plugin(BasePlugin):
                 f"operator={qq_event.actor or '(空)'} times={qq_event.extra.get('times')} "
                 f"框架会话={sid}"
             )
+            if not qq_event.actor:
+                # 只有昵称、没有 QQ 也跳过：无法确认是谁，发"有人"只会混淆。
+                logger.warning(
+                    f"[QQ增强2] 资料卡点赞缺少点赞者QQ，跳过唤醒: "
+                    f"adapter={adapter_name} nick={qq_event.actor_name or '(空)'} "
+                    f"times={qq_event.extra.get('times')} 框架会话={sid}")
+                return
+            raw_actor = qq_event.actor
+            qq_event.actor = _valid_qq(raw_actor)
+            if not qq_event.actor:
+                logger.warning(
+                    f"[QQ增强2] 资料卡点赞QQ无效({raw_actor!r})，跳过唤醒: "
+                    f"adapter={adapter_name} nick={qq_event.actor_name or '(空)'} "
+                    f"times={qq_event.extra.get('times')} 框架会话={sid}")
+                return
             qq_event.sid = self._resolve_like_sid(adapter_name, raw, qq_event.actor)
+            if not _valid_target_sid(qq_event.sid):
+                logger.warning(
+                    f"[QQ增强2] 资料卡点赞没有可用会话，跳过: "
+                    f"adapter={adapter_name} operator={qq_event.actor or '(空)'} sid={qq_event.sid}")
+                return
             await self.wake_scheduler.on_profile_like(qq_event)
             return
 

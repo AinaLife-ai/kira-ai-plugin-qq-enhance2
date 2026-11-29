@@ -103,6 +103,13 @@ def _uid(raw: dict, *keys: str) -> str:
             return str(v)
     return ""
 
+_INVALID_QQ = frozenset({"", "0", "none", "null"})
+
+def _valid_qq(value: Any) -> str:
+    """0/None/null/空串不是有效 QQ，统一归一化为空串。"""
+    text = _s(value).strip()
+    return "" if text.lower() in _INVALID_QQ else text
+
 
 def _nick(raw: dict, *keys: str) -> str:
     for k in keys:
@@ -339,7 +346,7 @@ def normalize_notice(
             times = 1
         # 点赞者字段：NapCat/SnowLuma 用 operator_id；部分实现（LLOneBot 变体）
         # 可能放在 user_id → 兜底，避免 actor 为空导致会话解析成 `dm:`
-        who = operator_id or user_id or target_id
+        who = _valid_qq(operator_id) or _valid_qq(user_id) or _valid_qq(target_id)
         return QQEvent(eid=_eid(), etype=E_PROFILE_LIKE_SELF, sid=sid, ts=ts,
                        actor=who, extra={"times": times})
 

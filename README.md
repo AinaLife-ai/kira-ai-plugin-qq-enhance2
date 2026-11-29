@@ -178,6 +178,26 @@
 ## 更新日志
 
 <details>
+<summary><b>v1.2.5</b>（2026-11-28）— SnowLuma 资料卡点赞会话拦截</summary>
+
+### 🐞 SnowLuma 资料卡点赞：只防无效会话，不再猜兜底
+- **NapCat 与 SnowLuma 的差异**：NapCat 在 `detail.uin` 为 0 时仍会发出
+  `notify/profile_like`；SnowLuma 旧逻辑直接 `return []`，整条事件消失。
+- **插件侧**：点赞者 QQ 为 `0` / `None` / 空时，只写 warning 日志、不唤醒；
+  有有效 QQ 时仍按原设计：最近活跃会话，没有就 `qq:dm:<QQ>`。
+  `dm:<QQ>` 即使当前没有会话也可能可发，不再用兜底群替换。
+- **最终校验**：`dm:None` / `dm:` / `dm:0` / `gm:None` / `gm:0` 一律跳过，
+  绝不发送。
+- **协议端配合**：SnowLuma 侧补丁不再丢弃 `detail.uin=0` 的事件，
+  会回退 `responseHead.fromUin` / `fromUid`，并附带 `user_id`。
+
+### ✅ 验证
+`tests/test_regressions13.py` 与 `tests/test_core.py` 共 30 项通过
+（新增 operator 0/None/空 的归一化与会话拦截用例）。
+
+</details>
+
+<details>
 <summary><b>v1.2.4</b>（2026-11-25）— 头像下载重试 + 占位值过滤</summary>
 
 ### 🐞 头像恒报「图片下载失败（ConnectError: ）」
