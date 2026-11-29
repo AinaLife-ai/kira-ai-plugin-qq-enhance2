@@ -2,8 +2,10 @@
 
 from .qq_profile import QQProfileTool
 from .qq_group_profile import QQGroupProfileTool
+from .qq_request import QQRequestTool
 
 __all__ = [
     "QQProfileTool",
     "QQGroupProfileTool",
+    "QQRequestTool",
 ]
