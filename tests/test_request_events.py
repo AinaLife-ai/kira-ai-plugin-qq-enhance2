@@ -95,6 +95,40 @@ async def _run_native():
     rev.uninstall()
 
 
+def test_native_uninstall_removes_callback():
+    """原生模式下 uninstall 必须精确摘掉 callback（否则热重载越挂越多）。"""
+    rev.uninstall()
+
+    class NativeClient:
+        def __init__(self):
+            self.event_callbacks = {"request": []}
+
+        def request_event(self):
+            def deco(fn):
+                self.event_callbacks["request"].append(fn)
+                return fn
+            return deco
+
+        async def handle_message(self, data):
+            pass
+
+    async def handler(data, client):
+        pass
+
+    rev.add_handler(handler)
+    client = NativeClient()
+    check("原生注册", rev.ensure_hook(client) == "native")
+    check("回调 +1", len(client.event_callbacks["request"]) == 1)
+    rev.uninstall()
+    check("uninstall 摘掉回调", len(client.event_callbacks["request"]) == 0)
+
+    rev.add_handler(handler)
+    check("再次注册仍是 native", rev.ensure_hook(client) == "native")
+    check("不会重复挂", len(client.event_callbacks["request"]) == 1,
+          len(client.event_callbacks["request"]))
+    rev.uninstall()
+
+
 def test_hot_reload_state_shared():
     """模块被重新导入（热更新）时，handler 状态不能丢/不能重复。"""
     import importlib
@@ -126,6 +160,7 @@ def main():
     test_patch()
     test_native()
     test_hot_reload_state_shared()
+    test_native_uninstall_removes_callback()
     print("\n=== request_events 全部通过 ===")
 
 

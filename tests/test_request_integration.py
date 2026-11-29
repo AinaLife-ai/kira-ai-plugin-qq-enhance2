@@ -240,9 +240,21 @@ def test_hot_reload_no_residue():
             self_id=SELF_ID, adapter_name="napcat", nicknames={FRIEND_QQ: "拾雨"})
         inst, published = await build_plugin(adapter, {"request_friend": True})
         rev = inst._on_raw_request.__func__.__globals__["request_events"]
+        client = adapter.bot
+        native = hasattr(client, "request_event")
+        registered_callbacks = (
+            len(getattr(client, "event_callbacks", {}).get("request", []))
+            if native else 0
+        )
         check("重载前：handler=1", rev.handler_count() == 1, rev.handler_count())
-        check("重载前：类已打补丁",
-              getattr(NapCatWebSocketClient.handle_message, "_qqe2_request_hook", False))
+        if native:
+            check("重载前：走原生通道", inst._request_hooks.get("napcat") == "native")
+            check("重载前：原生回调已注册", registered_callbacks >= 1)
+            check("重载前：未打补丁",
+                  not getattr(NapCatWebSocketClient.handle_message, "_qqe2_request_hook", False))
+        else:
+            check("重载前：类已打补丁",
+                  getattr(NapCatWebSocketClient.handle_message, "_qqe2_request_hook", False))
 
         # 重复 initialize 不应重复注册/起第二个轮询
         await inst.initialize()
@@ -250,14 +262,24 @@ def test_hot_reload_no_residue():
 
         await stop(inst)
         check("terminate 后 handler 清空", rev.handler_count() == 0, rev.handler_count())
-        check("terminate 后补丁还原",
-              not getattr(NapCatWebSocketClient.handle_message, "_qqe2_request_hook", False))
+        if native:
+            check("terminate 后原生回调 -1",
+                  len(client.event_callbacks["request"]) == registered_callbacks - 1,
+                  len(client.event_callbacks["request"]))
+        else:
+            check("terminate 后补丁还原",
+                  not getattr(NapCatWebSocketClient.handle_message, "_qqe2_request_hook", False))
 
         inst2, _ = await build_plugin(adapter, {"request_friend": True})
         rev2 = inst2._on_raw_request.__func__.__globals__["request_events"]
         check("新实例重新注册", rev2.handler_count() == 1)
-        check("新实例重新打补丁",
-              getattr(NapCatWebSocketClient.handle_message, "_qqe2_request_hook", False))
+        if native:
+            check("新实例重新挂原生回调",
+                  len(adapter.bot.event_callbacks["request"]) == registered_callbacks,
+                  len(adapter.bot.event_callbacks["request"]))
+        else:
+            check("新实例重新打补丁",
+                  getattr(NapCatWebSocketClient.handle_message, "_qqe2_request_hook", False))
         await stop(inst2)
     asyncio.run(run())
 
