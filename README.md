@@ -51,7 +51,7 @@
 
 ## 配置
 
-详见 `schema.json`（57 个配置键）。完整列表：
+详见 `schema.json`（58 个配置键）。完整列表：
 
 ### 感知层（他人事件）
 
@@ -127,11 +127,12 @@
 
 | 配置 | 默认 | 说明 |
 |------|------|------|
-| `request_friend` | false | 好友申请：接收 + 通知 + 审批 |
-| `request_group_join` | false | 加群申请（别人申请加入 bot 管理的群） |
-| `request_group_invite` | false | 群邀请（别人邀请 bot 进群） |
-| `delete_friend` | false | 允许删除好友（高危） |
-| `leave_group` | false | 允许主动退群（高危，不含解散） |
+| `tools_request` | false | **qq_request 工具总开关**：关闭时只通知，不查询/审批/删好友/退群 |
+| `request_friend` | false | 好友申请：接收 + 通知（审批需开 `tools_request`） |
+| `request_group_join` | false | 加群申请（别人申请加入 bot 管理的群；审批需开 `tools_request`） |
+| `request_group_invite` | false | 群邀请（别人邀请 bot 进群；审批需开 `tools_request`） |
+| `delete_friend` | false | 允许删除好友（需开 `tools_request`；高危） |
+| `leave_group` | false | 允许主动退群（需开 `tools_request`；高危，不含解散） |
 | `request_auto_handle` | true | 开：AI 自主通过/拒绝；关：只有主人能改状态，AI 需先询问 |
 | `request_ask_owner` | true | 允许 AI 拿不准时私聊主人（只提供目标，不自动发） |
 | `request_notify_sessions` | [] | 非空时请求通知只发这里（如 `napcat:gm:123456`） |
@@ -212,6 +213,21 @@
   （每会话最多 20 条事件，30 秒落盘一次，24 小时 TTL）。
 
 ## 更新日志
+
+<details>
+<summary><b>v1.3.2</b>（2026-11-29）— 新增 qq_request 工具总开关</summary>
+
+### ✨ `tools_request`（默认关）
+- 之前 `qq_request` 工具跟着任一申请/关系开关注入，只要开了 `request_friend`
+  等就自动可用；现在拆出**独立总开关**，默认关。
+- 关闭时：申请照常感知、通知（按 `request_friend` 等），但 AI 不能查询/审批/
+  删好友/退群/询问主人；开启后才注入 `qq_request`。
+- 这样"只想让 bot 知道有人申请、由主人手动处理"的用户可以完全锁住操作面。
+
+### ✅ 验证
+pytest **255**；前端后端一致性 10/10；audit 14/14。
+
+</details>
 
 <details>
 <summary><b>v1.3.1</b>（2026-11-29）— 原生 request 事件热重载回调修复</summary>
