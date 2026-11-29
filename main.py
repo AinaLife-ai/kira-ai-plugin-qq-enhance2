@@ -140,6 +140,8 @@ class QQEnhance2Plugin(BasePlugin):
         self.recall_show_content = self.plugin_cfg.get("recall_show_content", True)
 
         self.tools_profile = self.plugin_cfg.get("tools_profile", True)
+        # 申请/关系工具 qq_request 的总开关（默认关：只通知，不处理）
+        self.tools_request = self.plugin_cfg.get("tools_request", False)
         # 资料工具是否显示详细信息（年龄/生日/地区/群等级等）；关闭只显示基础字段
         self.profile_detail = self.plugin_cfg.get("profile_detail", True)
 
@@ -1225,6 +1227,9 @@ class QQEnhance2Plugin(BasePlugin):
         )
 
     def _request_tool_active(self) -> bool:
+        """qq_request 是否注入：总开关 + 至少一个具体能力开启。"""
+        if not self.tools_request:
+            return False
         return any(self.kind_enabled(k) for k in (
             KIND_FRIEND, KIND_GROUP_JOIN, KIND_GROUP_INVITE,
             "delete_friend", "leave_group",

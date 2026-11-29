@@ -67,6 +67,7 @@ class Ev:
 
 def test_defaults():
     expected = {
+        "tools_request": False,
         "request_friend": False,
         "request_group_join": False,
         "request_group_invite": False,

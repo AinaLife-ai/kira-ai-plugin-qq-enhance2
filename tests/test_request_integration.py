@@ -360,6 +360,29 @@ def test_im_delivery_path():
     asyncio.run(run())
 
 
+def test_tools_request_switch():
+    """tools_request 是独立总开关：默认关；关了只通知不处理。"""
+    async def run():
+        adapter, queue, calls = make_real_adapter(
+            self_id=SELF_ID, adapter_name="napcat", nicknames={FRIEND_QQ: "拾雨"})
+
+        inst, _ = await build_plugin(adapter, {"request_friend": True})
+        check("默认关：不注入 qq_request", inst._request_tool_active() is False)
+        check("默认值 False", inst.tools_request is False)
+        await stop(inst)
+
+        inst2, _ = await build_plugin(
+            adapter, {"request_friend": True, "tools_request": True})
+        check("开启后注入", inst2._request_tool_active() is True)
+        await stop(inst2)
+
+        inst3, _ = await build_plugin(adapter, {"tools_request": True})
+        check("只有总开关、没具体能力 → 不注入",
+              inst3._request_tool_active() is False)
+        await stop(inst3)
+    asyncio.run(run())
+
+
 def test_default_off_no_capture():
     async def run():
         adapter, queue, calls = make_real_adapter(self_id=SELF_ID, adapter_name="napcat")
@@ -406,6 +429,7 @@ def main():
     test_hot_reload_no_residue()
     test_new_adapter_instance_rebind()
     test_im_delivery_path()
+    test_tools_request_switch()
     test_default_off_no_capture()
     test_auto_off_gate()
     print("\n=== request_integration 全部通过 ===")

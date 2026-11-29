@@ -284,35 +284,41 @@
         "default": false,
         "hint": "在控制台打印事件收集和动态注入的详细日志，用于排查功能是否生效。平时不用开启。"
     },
+    "tools_request": {
+        "name": "启用 qq_request 工具",
+        "type": "switch",
+        "default": false,
+        "hint": "开启后 AI 才能查询/审批好友申请、加群申请、群邀请，以及删好友、退群、询问主人；关闭时只通知不处理。"
+    },
     "request_friend": {
         "name": "好友申请",
         "type": "switch",
         "default": false,
-        "hint": "接收好友申请并允许 AI 处理（一个开关管感知、通知、审批）。"
+        "hint": "接收好友申请并通知（审批需开启 qq_request 工具）。"
     },
     "request_group_join": {
         "name": "加群申请",
         "type": "switch",
         "default": false,
-        "hint": "别人申请加入 bot 管理的群时通知并允许处理。SnowLuma 没有实时加群事件，靠轮询发现。"
+        "hint": "别人申请加入 bot 管理的群时通知（审批需开启 qq_request 工具；SnowLuma 靠轮询发现）。"
     },
     "request_group_invite": {
         "name": "群邀请",
         "type": "switch",
         "default": false,
-        "hint": "别人邀请 bot 进群时通知并允许处理。"
+        "hint": "别人邀请 bot 进群时通知（审批需开启 qq_request 工具）。"
     },
     "delete_friend": {
         "name": "删除好友",
         "type": "switch",
         "default": false,
-        "hint": "允许 AI 删除好友（高危，默认关）。"
+        "hint": "允许 AI 删除好友（需开启 qq_request 工具；高危，默认关）。"
     },
     "leave_group": {
         "name": "主动退群",
         "type": "switch",
         "default": false,
-        "hint": "允许 AI 主动退群（高危，默认关）。"
+        "hint": "允许 AI 主动退群（需开启 qq_request 工具；高危，默认关）。"
     },
     "request_auto_handle": {
         "name": "AI 自主处理",
