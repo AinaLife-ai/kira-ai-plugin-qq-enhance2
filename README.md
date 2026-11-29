@@ -214,6 +214,23 @@
 ## 更新日志
 
 <details>
+<summary><b>v1.3.1</b>（2026-11-29）— 原生 request 事件热重载回调修复</summary>
+
+### 🐞 热重载后原生回调重复挂载
+- 上游 KiraAI dev 已合并 request 事件（`request_event()`），插件会走原生通道、不再打补丁；
+- 旧 `uninstall()` 只清空内部注册表，没有把 callback 从
+  `client.event_callbacks["request"]` 摘掉 —— 热重载后同一个 client 会累积多个
+  callback，同一事件被分发多次；
+- 现在 `uninstall()` 精确移除自己的 callback，热重载后数量稳定
+  （1 → 2 → 1 → 2 → 1）。
+
+### ✅ 验证
+pytest **253**；上游 dev（`5763a8f`）原生路径 + IM 投递去重、热重载稳定；
+3.1.2 / 3.2.0 / 3.3.0 / 3.4.0 仍全绿。
+
+</details>
+
+<details>
 <summary><b>v1.3.0</b>（2026-11-29）— 好友申请 / 加群申请 / 群邀请中心</summary>
 
 ### ✨ 新功能
