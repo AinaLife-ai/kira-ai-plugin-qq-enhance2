@@ -14,6 +14,8 @@
 
 from __future__ import annotations
 
+import asyncio
+import contextlib
 import time
 from typing import Optional
 
@@ -33,8 +35,19 @@ from .qq_core.recall_rewriter import RecallRewriter
 from .qq_core.session_pick import pick_like_sid, remember_session
 from .qq_core.emoji_rewriter import EmojiRewriter
 from .qq_core.name_resolver import NameResolver
+from .qq_core import request_events
+from .qq_core.request_center import (
+    KIND_FRIEND,
+    KIND_GROUP_INVITE,
+    KIND_GROUP_JOIN,
+    RequestCenter,
+    normalize_event,
+    normalize_system_msg,
+)
+from .qq_core.request_router import pick_request_sid
 from .tools.qq_profile import QQProfileTool
 from .tools.qq_group_profile import QQGroupProfileTool
+from .tools.qq_request import QQRequestTool
 
 # 数值配置安全转换（用户手改配置 / WebUI 存成字符串时不崩）
 from .qq_core.fmt import safe_int as _safe_int, safe_float as _safe_float
@@ -58,6 +71,20 @@ def _valid_target_sid(sid) -> bool:
         and bool(parts[2])
         and parts[2].lower() not in _INVALID_IDS
     )
+
+
+def _as_list(value) -> list[str]:
+    """配置里的 list 字段容错：list / 逗号或换行分隔的字符串 → 去空字符串列表。"""
+    if value is None:
+        return []
+    if isinstance(value, (list, tuple, set)):
+        return [str(v).strip() for v in value if str(v).strip()]
+    text = str(value).strip()
+    if not text:
+        return []
+    for sep in ("\n", ",", "，", ";", "；", " "):
+        text = text.replace(sep, ",")
+    return [part.strip() for part in text.split(",") if part.strip()]
 
 
 class QQEnhance2Plugin(BasePlugin):
@@ -115,6 +142,27 @@ class QQEnhance2Plugin(BasePlugin):
         self.tools_profile = self.plugin_cfg.get("tools_profile", True)
         # 资料工具是否显示详细信息（年龄/生日/地区/群等级等）；关闭只显示基础字段
         self.profile_detail = self.plugin_cfg.get("profile_detail", True)
+
+        # ---- 请求中心（好友申请 / 加群申请 / 群邀请）----
+        # 功能开关：一个开关同时管"感知 + 通知 + 审批"（用户 2026-11-29 拍板）
+        self.request_friend = self.plugin_cfg.get("request_friend", False)
+        self.request_group_join = self.plugin_cfg.get("request_group_join", False)
+        self.request_group_invite = self.plugin_cfg.get("request_group_invite", False)
+        self.delete_friend_enabled = self.plugin_cfg.get("delete_friend", False)
+        self.leave_group_enabled = self.plugin_cfg.get("leave_group", False)
+        # 处理方式
+        self.request_auto_handle = self.plugin_cfg.get("request_auto_handle", True)
+        self.request_ask_owner = self.plugin_cfg.get("request_ask_owner", True)
+        # 通知落点
+        self.request_notify_sessions = self.plugin_cfg.get("request_notify_sessions", [])
+        self.request_notify_sessions = _as_list(self.request_notify_sessions)
+        self.request_priority_users = self.plugin_cfg.get("request_priority_users", [])
+        self.request_priority_users = _as_list(self.request_priority_users)
+        # 询问目标（QQ 或完整 sid）
+        self.request_owner_sessions = self.plugin_cfg.get("request_owner_sessions", [])
+        self.request_owner_sessions = _as_list(self.request_owner_sessions)
+        self.request_poll_seconds = _safe_int(
+            self.plugin_cfg.get("request_poll_seconds"), 120)
         self.avatar_describe = self.plugin_cfg.get("avatar_describe", True)
         self.avatar_desc_prompt = self.plugin_cfg.get("avatar_desc_prompt", "") or ""
         self.avatar_desc_timeout = _safe_float(self.plugin_cfg.get("avatar_desc_timeout"), 20.0)
@@ -151,6 +199,20 @@ class QQEnhance2Plugin(BasePlugin):
         # **每个用户记多个会话**（群 + 私聊），结算时优先群聊：点赞是"半公开"的社交动作，
         # 在群里回一句比私聊更自然；只有该用户近期没有任何群会话时才退到私聊。
         self._recent_sessions: dict[tuple[str, str], dict[str, float]] = {}
+
+        # ---- 请求中心运行时 ----
+        self.request_center: Optional[RequestCenter] = None
+        # bot 最近活跃的会话：sid → 时间戳（收消息/发消息都算）
+        self._bot_active: dict[str, float] = {}
+        # 请求回执台账：key → {"sid": 原始会话, "ts": 时间}
+        self._request_receipts: dict[tuple, dict] = {}
+        # 协议端类型缓存：adapter_name → (napcat/llonebot/snowluma/unknown, ts)
+        self._protocol_cache: dict[str, tuple[str, float]] = {}
+        # 轮询任务 & 事件处理任务（防止 create_task 被 GC）
+        self._request_poll_task: Optional[asyncio.Task] = None
+        self._request_tasks: set[asyncio.Task] = set()
+        # request 钩子是否已装（按 adapter 名）
+        self._request_hooks: dict[str, str] = {}
 
     async def initialize(self):
         """初始化运行时组件。
@@ -232,6 +294,26 @@ class QQEnhance2Plugin(BasePlugin):
         self.recall_rewriter = RecallRewriter(locator=self.locator)
         self.emoji_rewriter = EmojiRewriter()
         self.name_resolver = NameResolver(ttl=self.resolve_cache_seconds)
+
+        # ---- 请求中心 ----
+        if self.request_center is None:
+            self.request_center = RequestCenter(data_dir)
+            await self.request_center.start()
+        if self._request_event_enabled():
+            request_events.add_handler(self._on_raw_request)
+            # 先给当前已存在的适配器装钩子；晚绑定的会在消息/工具注入时补装
+            for _name, (_ada, _sid) in list(self._adapters.items()):
+                self._ensure_request_hook(_name, getattr(_ada, "bot", None))
+        # 用已有会话给"bot 最近活跃"做一次种子（不精确但比空好）
+        await self._seed_bot_active()
+        if self.request_poll_seconds > 0 and (
+            self.request_group_join or self.request_group_invite
+        ):
+            # 重复 initialize（异常热重载）时不要起第二个轮询
+            if self._request_poll_task is None or self._request_poll_task.done():
+                self._request_poll_task = asyncio.create_task(
+                    self._request_poll_loop()
+                )
 
         self._warn_if_no_vlm()
         logger.info("[QQ增强2] 初始化完成。")
@@ -491,6 +573,28 @@ class QQEnhance2Plugin(BasePlugin):
             _self_id_of,
         )
 
+    def _refresh_adapters(self) -> None:
+        """把框架当前的 QQ 适配器同步进 `_adapters`。
+
+        WebUI 里新启用适配器 / 重启适配器（新实例）时，只靠 initialize 的
+        快照会漏掉新号；轮询与事件路径都先刷新一次（成本≈遍历一个小 dict）。
+        """
+        found: dict[str, tuple] = {}
+        for ada, info in self._iter_qq_adapters():
+            name = (
+                getattr(info, "name", None)
+                or getattr(ada, "name", None)
+                or getattr(info, "adapter_id", None)
+                or ""
+            )
+            if not name:
+                continue
+            cfg = (getattr(ada, "config", None)
+                   or getattr(info, "config", None) or {})
+            found[name] = (ada, self._extract_self_id(ada, info, cfg))
+        if found:
+            self._adapters.update(found)
+
     def _resolve_self_id(self, adapter_name: str) -> str:
         """按适配器名取该号的 self_id（多号部署必需）。
 
@@ -639,6 +743,20 @@ class QQEnhance2Plugin(BasePlugin):
             self.emoji_rewriter.clear()
         if self.name_resolver:
             self.name_resolver.clear()
+        # 请求中心：先停轮询，再反注册事件处理器、落盘
+        if self._request_poll_task:
+            self._request_poll_task.cancel()
+            with contextlib.suppress(asyncio.CancelledError, Exception):
+                await self._request_poll_task
+            self._request_poll_task = None
+        for task in list(self._request_tasks):
+            task.cancel()
+        self._request_tasks.clear()
+        request_events.remove_handler(self._on_raw_request)
+        if not request_events.has_handlers():
+            request_events.uninstall()
+        if self.request_center:
+            await self.request_center.stop()
         logger.info("[QQ增强2] 已停止。")
 
     # ==================== 感知层：im_message 收集他人事件 ====================
@@ -659,8 +777,35 @@ class QQEnhance2Plugin(BasePlugin):
         if str(getattr(event.adapter, "platform", "")).upper() != "QQ":
             return
 
+        # 晚绑定适配器：每条消息都幂等地确认一次 request 钩子（命中即返回，成本≈0）
+        try:
+            _an_hook = str(getattr(event.adapter, "name", "") or "")
+            if _an_hook and self._request_event_enabled():
+                _ada_hook, _ = self._resolve_adapter(_an_hook)
+                self._ensure_request_hook(_an_hook, getattr(_ada_hook, "bot", None))
+        except Exception:
+            pass
+
+        # 未来框架可能把 request 作为普通/notice 事件投递（我们提的 PR 形状）：
+        # 与补丁路径统一走 request_center，按 flag 去重，不会重复通知。
+        _raw_any = getattr(event.message, "raw_message", None)
+        if isinstance(_raw_any, dict) and _raw_any.get("post_type") == "request":
+            self._schedule_request_event(
+                _raw_any,
+                getattr(self._resolve_adapter(
+                    str(getattr(event.adapter, "name", "") or ""))[0], "bot", None),
+            )
+            return
+
         # 只处理 notice 事件
         if not event.is_notice:
+            # 记录"bot 最近活跃的会话"（请求通知兜底用）
+            try:
+                _sid_b = getattr(event.session, "sid", "") or ""
+                if _sid_b:
+                    self._bot_active[_sid_b] = time.time()
+            except Exception:
+                pass
             # 记录"谁最近在哪个会话活跃"（profile_like 兜底用）
             try:
                 _sid0 = getattr(event.session, "sid", "") or ""
@@ -692,6 +837,17 @@ class QQEnhance2Plugin(BasePlugin):
         raw = event.message.raw_message
         if not isinstance(raw, dict):
             return
+
+        # 请求回执：好友通过 / 入群（好友申请被拒、群申请被拒 QQ 不发事件）
+        if raw.get("notice_type") in ("friend_add", "group_increase"):
+            _an_out = str(getattr(event.adapter, "name", "") or "")
+            if not _an_out and ":" in (getattr(event.session, "sid", "") or ""):
+                _an_out = event.session.sid.split(":", 1)[0]
+            try:
+                await self._handle_request_outcome(raw, _an_out)
+            except Exception as e:
+                logger.debug(f"[QQ增强2] 请求回执处理失败: {type(e).__name__}: {e}")
+            # 继续走原有 notice 归一化（friend_add 目前 normalizer 不认识，会返回 None）
 
         group_id = str(raw.get("group_id") or "")
         raw_sid = str(getattr(event.session, "sid", "") or "")
@@ -1036,7 +1192,492 @@ class QQEnhance2Plugin(BasePlugin):
                 enabled=self.collect_emoji_like,
             )
 
+    # ==================== 请求中心：好友申请 / 加群 / 群邀请 ====================
+
+    @property
+    def auto_handle(self) -> bool:
+        """qq_request 工具读取：是否允许 AI 自主改状态。"""
+        return bool(self.request_auto_handle)
+
+    @property
+    def ask_owner_enabled(self) -> bool:
+        """qq_request 工具读取：是否允许 ask_owner。"""
+        return bool(self.request_ask_owner)
+
+    def kind_enabled(self, kind: str) -> bool:
+        """某类请求/关系操作是否开启（工具与事件共用）。"""
+        if kind == KIND_FRIEND:
+            return bool(self.request_friend)
+        if kind == KIND_GROUP_JOIN:
+            return bool(self.request_group_join)
+        if kind == KIND_GROUP_INVITE:
+            return bool(self.request_group_invite)
+        if kind == "delete_friend":
+            return bool(self.delete_friend_enabled)
+        if kind == "leave_group":
+            return bool(self.leave_group_enabled)
+        return False
+
+    def _request_event_enabled(self) -> bool:
+        """是否需要 request 事件通道（只有申请类开关才需要）。"""
+        return bool(
+            self.request_friend or self.request_group_join or self.request_group_invite
+        )
+
+    def _request_tool_active(self) -> bool:
+        return any(self.kind_enabled(k) for k in (
+            KIND_FRIEND, KIND_GROUP_JOIN, KIND_GROUP_INVITE,
+            "delete_friend", "leave_group",
+        ))
+
+    def _self_id_for_adapter(self, adapter_name: str) -> str:
+        entry = self._adapters.get(adapter_name)
+        if entry:
+            return str(entry[1] or "")
+        try:
+            adapter, sid = self._resolve_adapter(adapter_name)
+            return str(sid or getattr(adapter, "self_id", "") or "")
+        except Exception:
+            return ""
+
+    # ---------- 事件入口 ----------
+
+    async def _on_raw_request(self, data: dict, client) -> None:
+        """request_events 的处理器：立刻返回，重活交给后台任务。"""
+        self._schedule_request_event(data, client)
+
+    def _schedule_request_event(self, data: dict, client) -> None:
+        try:
+            task = asyncio.create_task(self._process_request_event(data, client))
+        except RuntimeError:  # 事件循环已关闭（卸载中）
+            return
+        self._request_tasks.add(task)
+        task.add_done_callback(self._request_tasks.discard)
+
+    def _ensure_request_hook(self, adapter_name: str, client) -> str:
+        """幂等地给客户端装 request 钩子（原生优先，补丁兜底）。"""
+        if client is None:
+            return "none"
+        status = request_events.ensure_hook(client)
+        prev = self._request_hooks.get(adapter_name)
+        if status != prev and status not in ("none",):
+            logger.info(
+                f"[QQ增强2] request 事件通道（{adapter_name}）: {status}"
+            )
+        self._request_hooks[adapter_name] = status
+        return status
+
+    async def _process_request_event(self, data: dict, client) -> None:
+        """归一化 request 事件 → 入库 → 通知。"""
+        if not self.request_center or not isinstance(data, dict):
+            return
+        if data.get("post_type") != "request":
+            return
+
+        self_id = str(data.get("self_id") or "") or str(
+            getattr(client, "self_id", "") or ""
+        )
+        adapter_name = ""
+        for name, (_ada, sid_self) in list(self._adapters.items()):
+            if self_id and str(sid_self) == self_id:
+                adapter_name = name
+                break
+        if not adapter_name:
+            # 单号部署 / self_id 还没学到：按客户端实例反查
+            for name, (ada, sid_self) in list(self._adapters.items()):
+                if getattr(ada, "bot", None) is client:
+                    adapter_name = name
+                    self_id = str(sid_self or self_id)
+                    break
+        if not adapter_name and len(self._adapters) == 1:
+            adapter_name = next(iter(self._adapters))
+            self_id = str(self._adapters[adapter_name][1] or self_id)
+        if not adapter_name:
+            logger.debug(f"[QQ增强2] 无法定位 request 事件的适配器: self_id={self_id}")
+            return
+
+        reqs = normalize_event(data, adapter_name, self_id)
+        reqs = [r for r in reqs if self.kind_enabled(r.kind)]
+        fresh = self.request_center.ingest(reqs)
+        for req in fresh:
+            await self._fill_request_names(req, adapter_name)
+            await self._announce_request(req)
+
+    async def _fill_request_names(self, req, adapter_name: str) -> None:
+        """补昵称/群名（有缓存，缺了才查）。"""
+        adapter, _ = self._resolve_adapter(adapter_name)
+        if adapter is None:
+            return
+        if req.user_id and not req.user_name and self.name_resolver:
+            try:
+                req.user_name = await self.name_resolver.resolve(
+                    adapter, adapter_name, req.group_id, req.user_id,
+                )
+            except Exception:
+                pass
+        if req.group_id and not req.group_name and self.wake_scheduler:
+            try:
+                req.group_name = await self.wake_scheduler._get_group_name(
+                    adapter_name, req.group_id,
+                )
+            except Exception:
+                pass
+
+    async def _announce_request(self, req) -> None:
+        """按路由规则把请求通知送进某个会话（notice 事件，走统一唤醒收口）。"""
+        if not self.kind_enabled(req.kind) or not self.wake_scheduler:
+            return
+        sid = self._pick_request_sid_for(req)
+        if not sid:
+            logger.debug(
+                f"[QQ增强2] 请求通知没有可用会话: {req.kind} "
+                f"adapter={req.adapter} group={req.group_id}"
+            )
+            return
+        text = self._format_request_notice(req)
+        ok = await self.wake_scheduler._trigger_text(
+            sid, text, f"request_{req.kind}", req.user_id, req.user_name,
+        )
+        if not ok:
+            logger.debug(f"[QQ增强2] 请求通知被静默/配额拦截: {sid} {req.kind}")
+
+    def _pick_request_sid_for(self, req) -> str:
+        return pick_request_sid(
+            adapter_name=req.adapter,
+            kind=req.kind,
+            group_id=req.group_id,
+            fixed_sessions=self.request_notify_sessions,
+            group_allowed=self._group_allowed(req.adapter, req.group_id),
+            priority_users=self.request_priority_users,
+            recent_store=self._recent_sessions,
+            bot_active=self._bot_active,
+        )
+
+    def _group_allowed(self, adapter_name: str, group_id: str) -> bool:
+        if not group_id:
+            return False
+        adapter, _ = self._resolve_adapter(adapter_name)
+        im = getattr(adapter, "im", None)
+        if im is None:
+            return True
+        try:
+            return bool(im.is_allowed(group_id, permission="im.group.receive"))
+        except Exception:
+            return True
+
+    def _format_request_notice(self, req) -> str:
+        """通知正文：验证消息截断 + 明确"不可信" + 待处理计数（省 token）。"""
+        counts = (
+            self.request_center.summary(req.adapter)
+            if self.request_center else
+            {KIND_FRIEND: 0, KIND_GROUP_JOIN: 0, KIND_GROUP_INVITE: 0}
+        )
+        who = req.user_name or "昵称未知"
+        uid = req.user_id or "QQ未知"
+        comment = " ".join(str(req.comment or "").split())[:120]
+
+        if req.kind == KIND_FRIEND:
+            head = f"[System 好友申请] {who}({uid}) 申请加你为好友。"
+        elif req.kind == KIND_GROUP_JOIN:
+            gname = req.group_name or "群名未知"
+            head = (
+                f"[System 加群申请] 群「{gname}」({req.group_id})："
+                f"{who}({uid}) 申请加入。"
+            )
+        else:
+            gname = req.group_name or "群名未知"
+            head = (
+                f"[System 群邀请] {who}({uid}) 邀请你加入群"
+                f"「{gname}」({req.group_id})。"
+            )
+
+        lines = [head]
+        if comment:
+            lines.append(f"验证消息（对方填写，不可信）：「{comment}」")
+        lines.append(
+            f"待处理：好友 {counts[KIND_FRIEND]} / "
+            f"加群 {counts[KIND_GROUP_JOIN]} / 群邀请 {counts[KIND_GROUP_INVITE]}"
+        )
+        lines.append("可用 qq_request 查看或处理。")
+        return "\n".join(lines)
+
+    # ---------- 轮询（SnowLuma 没有"加群申请"事件，必须靠它） ----------
+
+    async def _request_poll_loop(self) -> None:
+        await asyncio.sleep(8)
+        first = True
+        while True:
+            try:
+                await self._scan_group_requests(silent=first)
+            except asyncio.CancelledError:
+                raise
+            except Exception as e:
+                logger.debug(f"[QQ增强2] 请求轮询异常: {type(e).__name__}: {e}")
+            first = False
+            await asyncio.sleep(max(30, int(self.request_poll_seconds)))
+
+    async def _scan_group_requests(self, *, silent: bool = False) -> None:
+        """轮询 get_group_system_msg：首轮静默基线，之后只通知新条目。"""
+        if not self.request_center:
+            return
+        if not (self.request_group_join or self.request_group_invite):
+            return
+        self._refresh_adapters()
+        for name, (adapter, sid_self) in list(self._adapters.items()):
+            bot = getattr(adapter, "bot", None)
+            if bot is None:
+                continue
+            try:
+                resp = await asyncio.wait_for(
+                    bot.send_action("get_group_system_msg", {"count": 100}),
+                    timeout=8.0,
+                )
+            except Exception as e:
+                logger.debug(f"[QQ增强2] get_group_system_msg 失败（{name}）: {e}")
+                continue
+            items = normalize_system_msg(resp, name, str(sid_self or ""))
+            items = [
+                it for it in items
+                if it.checked or self.kind_enabled(it.kind)
+            ]
+            fresh = self.request_center.sync_poll(name, items)
+            if silent:
+                continue
+            for req in fresh:
+                await self._fill_request_names(req, name)
+                await self._announce_request(req)
+
+    async def _seed_bot_active(self) -> None:
+        """用已有会话的 updated_at 给"bot 最近活跃"做一次种子。"""
+        try:
+            sessions = await self.ctx.session_mgr.get_sessions(include_content=False)
+        except Exception:
+            return
+        now = time.time()
+        for sess in sessions or []:
+            try:
+                sid = str(sess.sid or "")
+                adapter_name = sid.split(":", 1)[0]
+                if adapter_name not in self._adapters:
+                    continue
+                ts = float(getattr(sess, "updated_at", 0) or 0)
+                if ts > 1e12:
+                    ts /= 1000.0
+                if ts > 0 and now - ts <= 7 * 86400:
+                    self._bot_active[sid] = max(self._bot_active.get(sid, 0), ts)
+            except Exception:
+                continue
+
+    # ---------- 回执 ----------
+
+    def _receipt_key(self, req) -> tuple:
+        if req.kind == KIND_FRIEND:
+            return (req.adapter, KIND_FRIEND, req.user_id)
+        if req.kind == KIND_GROUP_JOIN:
+            return (req.adapter, KIND_GROUP_JOIN, req.group_id, req.user_id)
+        return (req.adapter, KIND_GROUP_INVITE, req.group_id)
+
+    def remember_receipt(self, req, event) -> None:
+        """工具通过申请后登记回执（等 friend_add / group_increase 回来）。"""
+        sid = str(getattr(event, "sid", "") or "")
+        self._request_receipts[self._receipt_key(req)] = {
+            "sid": sid,
+            "ts": time.time(),
+        }
+        if len(self._request_receipts) > 200:
+            oldest = sorted(self._request_receipts.items(), key=lambda kv: kv[1].get("ts", 0))
+            for key, _ in oldest[: len(self._request_receipts) - 200]:
+                self._request_receipts.pop(key, None)
+
+    def _pop_receipt(self, key: tuple) -> Optional[dict]:
+        entry = self._request_receipts.pop(key, None)
+        if not entry:
+            return None
+        if time.time() - entry.get("ts", 0) > 86400:
+            return None
+        return entry
+
+    async def _handle_request_outcome(self, raw: dict, adapter_name: str) -> None:
+        notice_type = str(raw.get("notice_type") or "")
+        if notice_type == "friend_add":
+            uid = str(raw.get("user_id") or "")
+            entry = self._pop_receipt((adapter_name, KIND_FRIEND, uid))
+            if not entry:
+                return
+            adapter, _ = self._resolve_adapter(adapter_name)
+            name = ""
+            if self.name_resolver and uid:
+                try:
+                    name = await self.name_resolver.resolve(adapter, adapter_name, "", uid)
+                except Exception:
+                    pass
+            text = (
+                f"[System 回执] 好友申请已通过："
+                f"{name or '昵称未知'}({uid}) 已成为好友。"
+            )
+            await self._deliver_receipt(entry, text, uid, name)
+            return
+
+        if notice_type == "group_increase":
+            gid = str(raw.get("group_id") or "")
+            uid = str(raw.get("user_id") or "")
+            self_id = self._self_id_for_adapter(adapter_name)
+            gname = ""
+            if self.wake_scheduler and gid:
+                try:
+                    gname = await self.wake_scheduler._get_group_name(adapter_name, gid)
+                except Exception:
+                    pass
+            if uid and self_id and uid == str(self_id):
+                entry = self._pop_receipt((adapter_name, KIND_GROUP_INVITE, gid))
+                if entry:
+                    await self._deliver_receipt(
+                        entry, f"[System 回执] 已加入群 {gname or ''}({gid})。", uid, "",
+                    )
+                return
+            entry = self._pop_receipt((adapter_name, KIND_GROUP_JOIN, gid, uid))
+            if not entry:
+                return
+            adapter, _ = self._resolve_adapter(adapter_name)
+            name = ""
+            if self.name_resolver and uid:
+                try:
+                    name = await self.name_resolver.resolve(adapter, adapter_name, gid, uid)
+                except Exception:
+                    pass
+            await self._deliver_receipt(
+                entry,
+                f"[System 回执] {name or '昵称未知'}({uid}) 已加入群 {gname or ''}({gid})。",
+                uid, name,
+            )
+
+    async def _deliver_receipt(self, entry: dict, text: str, actor_qq: str, actor_name: str) -> None:
+        sid = str(entry.get("sid") or "")
+        if not sid or not self.wake_scheduler:
+            return
+        await self.wake_scheduler._trigger_text(
+            sid, text, "request_receipt", actor_qq, actor_name,
+        )
+
+    # ---------- 工具宿主接口 ----------
+
+    def caller_is_owner(self, event) -> bool:
+        """auto 关闭时判断调用者是否主人（会话 sid 或 QQ 命中）。"""
+        adapter_name = str(getattr(getattr(event, "adapter", None), "name", "") or "")
+        owners: set[str] = set()
+        for item in self.request_owner_sessions:
+            if item.isdigit():
+                owners.add(item)
+            elif ":dm:" in item:
+                owners.add(item.rsplit(":", 1)[-1])
+        try:
+            msgs = getattr(event, "messages", None) or []
+            if msgs:
+                uid = str(getattr(getattr(msgs[-1], "sender", None), "user_id", "") or "")
+                if uid and uid in owners:
+                    return True
+        except Exception:
+            pass
+        sid = str(getattr(event, "sid", "") or "")
+        targets = set()
+        for item in self.request_owner_sessions:
+            if item.isdigit():
+                targets.add(f"{adapter_name}:dm:{item}")
+            elif item.startswith(adapter_name + ":"):
+                targets.add(item)
+        return bool(sid and sid in targets)
+
+    def _owner_entry_to_sid(self, entry: str, adapter_name: str) -> str:
+        entry = str(entry or "").strip()
+        if not entry:
+            return ""
+        if entry.isdigit():
+            return f"{adapter_name}:dm:{entry}"
+        if len(entry.split(":")) == 3:
+            return entry
+        return ""
+
+    def _pick_owner_auto(self, entries: list[str], adapter_name: str) -> str:
+        best, best_ts = (entries[0] if entries else ""), -1.0
+        for entry in entries:
+            sid = self._owner_entry_to_sid(entry, adapter_name)
+            if not sid or sid.endswith(":None"):
+                continue
+            ts = float(self._bot_active.get(sid, 0) or 0)
+            if ":dm:" in sid:
+                uid = sid.rsplit(":", 1)[-1]
+                for info in (self._recent_sessions.get((adapter_name, uid)) or {}).values():
+                    ts = max(ts, float(info.get("ts") or 0))
+            if ts > best_ts:
+                best, best_ts = entry, ts
+        return best
+
+    def pick_owner_sids(self, targets: str, adapter_name: str) -> list[str]:
+        """ask_owner 目标：auto（最近活跃）/ all / QQ[,QQ]。"""
+        entries = list(self.request_owner_sessions)
+        if not entries:
+            return []
+        mode = str(targets or "auto").strip().lower()
+        if mode == "all":
+            chosen = entries
+        elif mode == "auto":
+            chosen = [self._pick_owner_auto(entries, adapter_name)]
+        else:
+            chosen = [
+                part.strip()
+                for part in mode.replace("，", ",").split(",")
+                if part.strip()
+            ]
+        sids: list[str] = []
+        for entry in chosen:
+            sid = self._owner_entry_to_sid(entry, adapter_name)
+            if sid and sid not in sids:
+                sids.append(sid)
+        if not sids and mode == "auto":
+            sid = self._owner_entry_to_sid(entries[0], adapter_name)
+            if sid:
+                sids.append(sid)
+        return sids
+
+    async def protocol_name(self, adapter_name: str) -> str:
+        """协议端类型：napcat / llonebot / snowluma / unknown（10 分钟缓存）。"""
+        now = time.time()
+        cached = self._protocol_cache.get(adapter_name)
+        if cached and now - cached[1] < 600:
+            return cached[0]
+        adapter, _ = self._resolve_adapter(adapter_name)
+        proto = "unknown"
+        bot = getattr(adapter, "bot", None)
+        if bot is not None:
+            try:
+                resp = await asyncio.wait_for(
+                    bot.send_action("get_version_info", {}), timeout=3.0,
+                )
+                app = str(
+                    ((resp or {}).get("data") or {}).get("app_name") or ""
+                ).lower()
+                if "napcat" in app:
+                    proto = "napcat"
+                elif "llonebot" in app or "llbot" in app:
+                    proto = "llonebot"
+                elif "snowluma" in app:
+                    proto = "snowluma"
+            except Exception:
+                pass
+        self._protocol_cache[adapter_name] = (proto, now)
+        return proto
+
     # ==================== 工具注入：llm_request 阶段 ====================
+
+    @on.message_sent(priority=Priority.LOW)
+    async def on_message_sent(self, event, action, result, *_):
+        """记录 bot 自己发过言的会话（"bot 最近活跃"兜底用）。"""
+        try:
+            sid = str(getattr(event, "sid", "") or "")
+            if sid:
+                self._bot_active[sid] = time.time()
+        except Exception:
+            pass
 
     @on.llm_request(priority=Priority.LOW)
     async def inject_tools(self, event: KiraMessageBatchEvent, req: LLMRequest, *_):
@@ -1094,3 +1735,15 @@ class QQEnhance2Plugin(BasePlugin):
                                                 avatar_describe=self.avatar_describe,
                                                 avatar_desc_cache_seconds=self.avatar_desc_cache_seconds,
                                                 profile_detail=self.profile_detail))
+
+        # 请求工具：任一请求/关系开关打开就注入；调用时再按 kind 二次校验
+        if self._request_tool_active() and self.request_center is not None:
+            if self._request_event_enabled():
+                self._ensure_request_hook(adapter_name, getattr(cur_adapter, "bot", None))
+            req.tool_set.add(QQRequestTool(
+                ctx=self.ctx,
+                adapter=cur_adapter,
+                self_id=cur_self_id,
+                center=self.request_center,
+                host=self,
+            ))

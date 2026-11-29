@@ -283,5 +283,72 @@
         "type": "switch",
         "default": false,
         "hint": "在控制台打印事件收集和动态注入的详细日志，用于排查功能是否生效。平时不用开启。"
+    },
+    "request_friend": {
+        "name": "好友申请",
+        "type": "switch",
+        "default": false,
+        "hint": "接收好友申请并允许 AI 处理（一个开关管感知、通知、审批）。"
+    },
+    "request_group_join": {
+        "name": "加群申请",
+        "type": "switch",
+        "default": false,
+        "hint": "别人申请加入 bot 管理的群时通知并允许处理。SnowLuma 没有实时加群事件，靠轮询发现。"
+    },
+    "request_group_invite": {
+        "name": "群邀请",
+        "type": "switch",
+        "default": false,
+        "hint": "别人邀请 bot 进群时通知并允许处理。"
+    },
+    "delete_friend": {
+        "name": "删除好友",
+        "type": "switch",
+        "default": false,
+        "hint": "允许 AI 删除好友（高危，默认关）。"
+    },
+    "leave_group": {
+        "name": "主动退群",
+        "type": "switch",
+        "default": false,
+        "hint": "允许 AI 主动退群（高危，默认关）。"
+    },
+    "request_auto_handle": {
+        "name": "AI 自主处理",
+        "type": "switch",
+        "default": true,
+        "hint": "开：AI 自己决定通过/拒绝；关：只有主人在场（会话或 QQ 命中主人目标）才能改状态，AI 需先询问主人。"
+    },
+    "request_ask_owner": {
+        "name": "允许询问主人",
+        "type": "switch",
+        "default": true,
+        "hint": "AI 拿不准时可私聊主人询问（只提供目标，不自动发）。"
+    },
+    "request_notify_sessions": {
+        "name": "指定通知会话",
+        "type": "list",
+        "default": [],
+        "hint": "非空时请求通知只发这里（如 napcat:gm:123456）。"
+    },
+    "request_priority_users": {
+        "name": "优先互动用户",
+        "type": "list",
+        "default": [],
+        "hint": "按顺序找这些 QQ 最近发言的群/私聊作为通知落点；留空则只按 bot 最近活跃会话。"
+    },
+    "request_owner_sessions": {
+        "name": "主人会话/QQ",
+        "type": "list",
+        "default": [],
+        "hint": "ask_owner 的目标：QQ 号（私聊）或完整会话（如 napcat:dm:123456）。AI 可选一个或全部。"
+    },
+    "request_poll_seconds": {
+        "name": "群申请轮询(秒)",
+        "type": "int",
+        "default": 120,
+        "min": 0,
+        "hint": "兜底轮询 get_group_system_msg 的间隔；0=关闭。SnowLuma 的加群申请必须靠它。"
     }
 }
