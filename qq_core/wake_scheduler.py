@@ -524,6 +524,10 @@ class WakeScheduler:
             actor_name: 点赞用户昵称（可为空）。
         """
         from .fmt import fmt_user
+        operator = str(operator or "").strip()
+        if not operator or operator.lower() in ("0", "none", "null"):
+            logger.warning("[QQ增强2] 点赞汇总缺少有效点赞者QQ，跳过唤醒")
+            return
         # 构造唤醒文本（带昵称，对齐框架 用户{QQ}({昵称}) 格式）
         text = f"[System {fmt_user(operator, actor_name)}赞了你的资料卡×{count}（过去{duration:.0f}秒）]"
         text = self._compose_text(text)

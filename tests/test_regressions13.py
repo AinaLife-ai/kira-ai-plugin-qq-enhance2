@@ -78,6 +78,15 @@ def test_stale_group_expires():
 def test_no_record_falls_back_to_dm():
     assert pick_like_sid({}, ADAPTER, UID) == DM
 
+def test_empty_operator_without_fallback_is_invalid_not_silent_dm():
+    """没有点赞者 QQ 时返回 `adapter:dm:`（上层会跳过并打日志）。"""
+    assert pick_like_sid({}, ADAPTER, "") == f"{ADAPTER}:dm:"
+
+def test_zero_or_none_operator_is_invalid():
+    """operator_id 0 / None / "None" 都被视为无效，不生成 dm:0 / dm:None。"""
+    for bad in (0, None, "0", "None", "none", "null"):
+        assert pick_like_sid({}, ADAPTER, bad) == f"{ADAPTER}:dm:", bad
+
 
 def test_force_dm_wins():
     """profile_like_dm_only=true → 强制私聊。"""
