@@ -278,7 +278,7 @@ def _render_type(etype: str, events: list[QQEvent],
         pair_ts: dict[tuple[str, str], int] = {}
         actor_names: dict[str, str] = {}
         target_names: dict[str, str] = {}
-        pair_action: dict[tuple[str, str], str] = {}
+        pair_text: dict[tuple[str, str], tuple[str, str]] = {}
         for ev in events:
             key = (ev.actor, ev.target)
             pair_count[key] = pair_count.get(key, 0) + 1
@@ -287,11 +287,14 @@ def _render_type(etype: str, events: list[QQEvent],
                 actor_names[ev.actor] = ev.actor_name
             if ev.target:
                 target_names[ev.target] = ev.target_name
-            # 默认归一为"戳了戳"，与框架归一解析保持一致；开启后才用协议端真实文案
+            # 默认归一为"戳了戳"，与框架归一解析保持一致；开启后才用协议端真实文案。
+            # 协议端可能把动作拆成两段：raw_action（如"揉了揉"）+ raw_suffix
+            # （如"的小脑瓜，轻轻的"），拼在目标名字后面才是完整文案。
             if poke_action_text:
                 act = str(ev.extra.get("raw_action") or "").strip()
-                if act and key not in pair_action:
-                    pair_action[key] = act
+                suf = str(ev.extra.get("raw_suffix") or "")
+                if act or suf:
+                    pair_text.setdefault(key, (act or "戳了戳", suf))
 
         # 按 target 归并
         by_target: dict[str, list[tuple[str, int]]] = {}
@@ -304,12 +307,20 @@ def _render_type(etype: str, events: list[QQEvent],
             ts = max((pair_ts.get((a, target), 0) for a, _ in lst), default=0)
             if len(lst) == 1:
                 actor, cnt = lst[0]
-                act = pair_action.get((actor, target), "") or "戳了戳"
+                act, suf = pair_text.get((actor, target), ("戳了戳", ""))
+                if not act:
+                    act = "戳了戳"
                 if actor and target and actor == target:
                     # 真的自己戳自己（群里可以；私聊的误判已在 normalizer 里修掉）
-                    part = f"{_fmt_user(actor, actor_names.get(actor, ''))} {act}自己"
+                    part = (
+                        f"{_fmt_user(actor, actor_names.get(actor, ''))} "
+                        f"{act}自己{suf}"
+                    )
                 else:
-                    part = f"{_fmt_user(actor, actor_names.get(actor, ''))} {act} {_fmt_user(target, tname)}"
+                    part = (
+                        f"{_fmt_user(actor, actor_names.get(actor, ''))} "
+                        f"{act} {_fmt_user(target, tname)}{suf}"
+                    )
                 if cnt > 1:
                     part += f"×{cnt}"
             else:
@@ -319,10 +330,16 @@ def _render_type(etype: str, events: list[QQEvent],
                     for a, _ in lst[:3]
                 ]
                 more = f"等{len(lst)}人" if len(lst) > 3 else ""
-                acts = [pair_action.get((a, target), "") for a, _ in lst]
-                acts = [a for a in acts if a]
-                act = max(set(acts), key=acts.count) if acts else "戳了戳"
-                part = f"{'、'.join(names)}{more} {act} {_fmt_user(target, tname)}"
+                texts = [
+                    pair_text.get((a, target), ("戳了戳", "")) for a, _ in lst
+                ]
+                act, suf = max(set(texts), key=texts.count) if texts else ("戳了戳", "")
+                if not act:
+                    act = "戳了戳"
+                part = (
+                    f"{'、'.join(names)}{more} {act} "
+                    f"{_fmt_user(target, tname)}{suf}"
+                )
                 if total > len(lst):
                     part += f"（共{total}次）"
             out.append((ts, part))

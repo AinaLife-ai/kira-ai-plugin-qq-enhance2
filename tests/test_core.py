@@ -423,6 +423,22 @@ class TestEnvRenderer:
         text = render_env_summary(events, max_per_type=6, max_chars=800)
         assert "用户1001(张三) 戳了戳 用户2002(李四)×2" in text
 
+    def test_poke_real_action_with_suffix(self):
+        """真实文案包含动作 + 后缀（揉了揉 … 的小脑瓜，轻轻的）。"""
+        now = int(time.time())
+        ev = QQEvent(
+            eid="e1", etype=E_POKE, sid="test:sid", ts=now,
+            actor="1", actor_name="慕娅", target="2", target_name="周武",
+            extra={"raw_action": "揉了揉", "raw_suffix": "的小脑瓜，轻轻的"},
+        )
+        text = render_env_summary([ev], poke_action_text=True)
+        assert "揉了揉" in text
+        assert "的小脑瓜，轻轻的" in text
+
+        plain = render_env_summary([ev], poke_action_text=False)
+        assert "戳了戳" in plain
+        assert "的小脑瓜" not in plain
+
     def test_kick_old(self):
         """踢旧淘汰测试。"""
         now = int(time.time())

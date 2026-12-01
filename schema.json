@@ -275,8 +275,8 @@
     "poke_action_text": {
         "name": "戳一戳使用真实动作文案",
         "type": "switch",
-        "default": false,
-        "hint": "关闭时统一显示为戳了戳。开启后按协议端原文显示，例如拍了拍、摸了摸。"
+        "default": true,
+        "hint": "默认开启：按协议端原文显示戳一戳动作（如拍了拍、揉了揉…的小脑瓜）。关闭后统一显示为戳了戳。"
     },
     "debug_log": {
         "name": "调试日志",

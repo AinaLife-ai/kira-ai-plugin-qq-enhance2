@@ -16,7 +16,10 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import json
+import os
 import time
+from pathlib import Path
 from typing import Optional
 
 from core.plugin import BasePlugin, PluginContext, logger, on, Priority
@@ -36,6 +39,7 @@ from .qq_core.session_pick import pick_like_sid, remember_session
 from .qq_core.emoji_rewriter import EmojiRewriter
 from .qq_core.name_resolver import NameResolver
 from .qq_core import request_events
+from .qq_core.migrations import migrate_poke_action_default
 from .qq_core.request_center import (
     KIND_FRIEND,
     KIND_GROUP_INVITE,
@@ -180,7 +184,7 @@ class QQEnhance2Plugin(BasePlugin):
             "wake_hint",
             "可随手用工具互动（回贴表情、回赞等）；别刷屏，也可以不回应。",
         ) or ""
-        self.poke_action_text = self.plugin_cfg.get("poke_action_text", False)
+        self.poke_action_text = self.plugin_cfg.get("poke_action_text", True)
         self.debug_log = self.plugin_cfg.get("debug_log", False)
 
         # 运行时组件
@@ -223,6 +227,8 @@ class QQEnhance2Plugin(BasePlugin):
         事件处理时按 event.adapter.name / sid 动态取对应适配器，
         避免"用第一个号的身份处理第二个号的事件"。
         """
+        # v1.3.3：poke_action_text 默认 false → true，对旧配置做一次性迁移
+        self._migrate_poke_action_default()
         # 收集所有 QQ 适配器（按真实 AdapterManager API）
         self._adapters: dict[str, tuple] = {}   # adapter_name → (adapter, self_id)
         for ada, info in self._iter_qq_adapters():
@@ -319,6 +325,66 @@ class QQEnhance2Plugin(BasePlugin):
 
         self._warn_if_no_vlm()
         logger.info("[QQ增强2] 初始化完成。")
+
+    def _migrate_poke_action_default(self) -> None:
+        """v1.3.3：把旧配置里的 `poke_action_text=false` 一次性改成 true。
+
+        纯逻辑见 `qq_core.migrations`；这里负责取 data 目录和落盘回调。
+        """
+        try:
+            changed = migrate_poke_action_default(
+                self.plugin_cfg,
+                self.ctx.get_plugin_data_dir(),
+                self._save_plugin_config_key,
+            )
+            if changed:
+                self.poke_action_text = True
+                logger.info(
+                    "[QQ增强2] 已迁移配置：poke_action_text 默认开启（一次性）"
+                )
+        except Exception as e:
+            logger.warning(
+                f"[QQ增强2] poke_action_text 迁移失败（将继续使用配置值）: "
+                f"{type(e).__name__}: {e}"
+            )
+        # 以内存配置为准（用户手动关掉时 marker 已存在，不会强改）
+        self.poke_action_text = bool(self.plugin_cfg.get("poke_action_text", True))
+
+    def _save_plugin_config_key(self, key: str, value) -> None:
+        """直接写插件配置文件（不触发 init_plugin 重载）。
+
+        `ctx.plugin_mgr.update_plugin_config()` 会重新初始化插件，在
+        initialize 里调用会造成递归/重载；这里按框架的存储格式直接落盘。
+        """
+        try:
+            from core.plugin.manager import PLUGIN_CONFIG_DIR
+        except Exception:
+            return
+        mgr = getattr(self.ctx, "plugin_mgr", None)
+        plugin_id = ""
+        for pid, inst in getattr(mgr, "plugin_instances", {}).items():
+            if inst is self:
+                plugin_id = pid
+                break
+        if not plugin_id:
+            return
+        path = Path(PLUGIN_CONFIG_DIR) / f"{plugin_id}.json"
+        data: dict = {}
+        if path.exists():
+            try:
+                loaded = json.loads(path.read_text(encoding="utf-8"))
+                if isinstance(loaded, dict):
+                    data = loaded
+            except Exception:
+                data = {}
+        data[key] = value
+        tmp = path.with_suffix(path.suffix + f".tmp.{os.getpid()}")
+        tmp.write_text(json.dumps(data, ensure_ascii=False, indent=4), encoding="utf-8")
+        os.replace(tmp, path)
+        try:
+            mgr.plugin_configs.setdefault(plugin_id, {})[key] = value
+        except Exception:
+            pass
 
     def _warn_if_no_vlm(self) -> None:
         """启动时检查默认视觉模型：没配置就提前告警（否则用户只看到"头像没有描述"）。
