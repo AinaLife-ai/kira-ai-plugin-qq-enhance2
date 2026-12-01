@@ -423,6 +423,75 @@ class TestEnvRenderer:
         text = render_env_summary(events, max_per_type=6, max_chars=800)
         assert "用户1001(张三) 戳了戳 用户2002(李四)×2" in text
 
+    def test_poke_real_action_with_suffix(self):
+        """真实文案包含动作 + 后缀（揉了揉 … 的小脑瓜，轻轻的）。"""
+        now = int(time.time())
+        ev = QQEvent(
+            eid="e1", etype=E_POKE, sid="test:sid", ts=now,
+            actor="1", actor_name="慕娅", target="2", target_name="周武",
+            extra={"raw_action": "揉了揉", "raw_suffix": "的小脑瓜，轻轻的"},
+        )
+        text = render_env_summary([ev], poke_action_text=True)
+        assert "揉了揉" in text
+        assert "的小脑瓜，轻轻的" in text
+
+        plain = render_env_summary([ev], poke_action_text=False)
+        assert "戳了戳" in plain
+        assert "的小脑瓜" not in plain
+
+    def test_poke_split_by_action_and_target(self):
+        """动作/后缀不同、或目标不同 → 必须分开，不能强行合并。"""
+        now = int(time.time())
+
+        def ev(a, t, act, suf=""):
+            return QQEvent(
+                eid=f"{a}-{t}-{act}", etype=E_POKE, sid="s", ts=now,
+                actor=a, actor_name=f"名{a}", target=t, target_name=f"名{t}",
+                extra={"raw_action": act, "raw_suffix": suf},
+            )
+
+        # 同一人、同一目标、不同动作 → 两行
+        text = render_env_summary(
+            [ev("1", "9", "揉了揉", "的小脑瓜"), ev("1", "9", "拍了拍")],
+            poke_action_text=True,
+        )
+        assert text.count("揉了揉") == 1 and text.count("拍了拍") == 1
+
+        # 不同人、同一目标、不同动作 → 两行
+        text = render_env_summary(
+            [ev("1", "9", "揉了揉", "的小脑瓜"), ev("2", "9", "拍了拍")],
+            poke_action_text=True,
+        )
+        assert "用户1" in text and "用户2" in text
+        assert text.count("揉了揉") == 1 and text.count("拍了拍") == 1
+
+        # 同一人、不同目标 → 两行
+        text = render_env_summary(
+            [ev("1", "8", "揉了揉"), ev("1", "9", "拍了拍")],
+            poke_action_text=True,
+        )
+        assert "用户8" in text and "用户9" in text
+        assert sum(1 for line in text.splitlines() if line.startswith("·")) == 2
+
+        # 后续事件缺昵称时，不能用空串覆盖已解析的昵称
+        text = render_env_summary(
+            [
+                ev("1", "9", "揉了揉"),
+                QQEvent("e2", E_POKE, "s", now + 1, actor="1", actor_name="",
+                        target="9", target_name="", extra={"raw_action": "揉了揉"}),
+            ],
+            poke_action_text=True,
+        )
+        assert "名1" in text and "名9" in text
+
+        # 多人、同一目标、同一动作 → 合并成一行
+        text = render_env_summary(
+            [ev("1", "9", "揉了揉"), ev("2", "9", "揉了揉")],
+            poke_action_text=True,
+        )
+        assert text.count("揉了揉") == 1
+        assert "用户1" in text and "用户2" in text
+
     def test_kick_old(self):
         """踢旧淘汰测试。"""
         now = int(time.time())

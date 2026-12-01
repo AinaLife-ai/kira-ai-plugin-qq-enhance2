@@ -9,9 +9,6 @@
 
 from __future__ import annotations
 
-import asyncio
-from typing import Optional
-
 try:
     from core.logging_manager import get_logger
     from core.provider import LLMRequest

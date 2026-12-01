@@ -271,59 +271,67 @@ def _render_type(etype: str, events: list[QQEvent],
     out: list[tuple[int, str]] = []
 
     if etype == E_POKE:
-        # 合并策略（省 token）：
-        # 1. 同 actor → 同 target 的 N 次 → ×N
-        # 2. 多 actor → 同 target → 合并为 "A、B、C 戳了戳 T"
-        pair_count: dict[tuple[str, str], int] = {}
-        pair_ts: dict[tuple[str, str], int] = {}
+        # 合并策略（省 token，但不能改语义）：
+        # 1. 只有「同一目标 + 同一动作 + 同一后缀」才合并；
+        # 2. 同 actor 对同 target 的 N 次同文案 → ×N；
+        # 3. 多 actor 对同 target 的同文案 → "A、B、C 文案 T"；
+        # 4. 动作/后缀不同、或目标不同 → 一律单独成行，绝不强行合并。
+        groups: dict[tuple[str, str, str], dict[str, int]] = {}
+        group_ts: dict[tuple[str, str, str], int] = {}
         actor_names: dict[str, str] = {}
         target_names: dict[str, str] = {}
-        pair_action: dict[tuple[str, str], str] = {}
         for ev in events:
-            key = (ev.actor, ev.target)
-            pair_count[key] = pair_count.get(key, 0) + 1
-            pair_ts[key] = max(pair_ts.get(key, 0), ev.ts)
-            if ev.actor:
-                actor_names[ev.actor] = ev.actor_name
-            if ev.target:
-                target_names[ev.target] = ev.target_name
-            # 默认归一为"戳了戳"，与框架归一解析保持一致；开启后才用协议端真实文案
+            act, suf = ("戳了戳", "")
             if poke_action_text:
-                act = str(ev.extra.get("raw_action") or "").strip()
-                if act and key not in pair_action:
-                    pair_action[key] = act
+                raw_act = str(ev.extra.get("raw_action") or "").strip()
+                raw_suf = str(ev.extra.get("raw_suffix") or "")
+                if raw_act or raw_suf:
+                    act, suf = (raw_act or "戳了戳", raw_suf)
+            key = (ev.target, act, suf)
+            g = groups.get(key)
+            if g is None:
+                g = groups[key] = {}
+                group_ts[key] = 0
+            g[ev.actor] = g.get(ev.actor, 0) + 1
+            group_ts[key] = max(group_ts[key], ev.ts)
+            # 只在有昵称时覆盖：避免同一个人后续事件缺昵称把已解析的名字冲掉
+            if ev.actor and ev.actor_name:
+                actor_names[ev.actor] = ev.actor_name
+            if ev.target and ev.target_name:
+                target_names[ev.target] = ev.target_name
 
-        # 按 target 归并
-        by_target: dict[str, list[tuple[str, int]]] = {}
-        for (actor, target), cnt in pair_count.items():
-            by_target.setdefault(target, []).append((actor, cnt))
-
-        for target, lst in by_target.items():
+        for (target, act, suf), actors in groups.items():
             tname = target_names.get(target, "")
-            total = sum(c for _, c in lst)
-            ts = max((pair_ts.get((a, target), 0) for a, _ in lst), default=0)
-            if len(lst) == 1:
-                actor, cnt = lst[0]
-                act = pair_action.get((actor, target), "") or "戳了戳"
+            total = sum(actors.values())
+            ts = group_ts[(target, act, suf)]
+            items = list(actors.items())
+            if len(items) == 1:
+                actor, cnt = items[0]
                 if actor and target and actor == target:
                     # 真的自己戳自己（群里可以；私聊的误判已在 normalizer 里修掉）
-                    part = f"{_fmt_user(actor, actor_names.get(actor, ''))} {act}自己"
+                    part = (
+                        f"{_fmt_user(actor, actor_names.get(actor, ''))} "
+                        f"{act}自己{suf}"
+                    )
                 else:
-                    part = f"{_fmt_user(actor, actor_names.get(actor, ''))} {act} {_fmt_user(target, tname)}"
+                    part = (
+                        f"{_fmt_user(actor, actor_names.get(actor, ''))} "
+                        f"{act} {_fmt_user(target, tname)}{suf}"
+                    )
                 if cnt > 1:
                     part += f"×{cnt}"
             else:
-                # 多人戳同一人：列出前 3 个 + "等N人"
+                # 多人对同一目标、同一动作文案：列前 3 个 + "等N人"
                 names = [
                     _fmt_user(a, actor_names.get(a, ""))
-                    for a, _ in lst[:3]
+                    for a, _ in items[:3]
                 ]
-                more = f"等{len(lst)}人" if len(lst) > 3 else ""
-                acts = [pair_action.get((a, target), "") for a, _ in lst]
-                acts = [a for a in acts if a]
-                act = max(set(acts), key=acts.count) if acts else "戳了戳"
-                part = f"{'、'.join(names)}{more} {act} {_fmt_user(target, tname)}"
-                if total > len(lst):
+                more = f"等{len(items)}人" if len(items) > 3 else ""
+                part = (
+                    f"{'、'.join(names)}{more} {act} "
+                    f"{_fmt_user(target, tname)}{suf}"
+                )
+                if total > len(items):
                     part += f"（共{total}次）"
             out.append((ts, part))
         return out
