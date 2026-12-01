@@ -369,14 +369,15 @@ class QQEnhance2Plugin(BasePlugin):
         if not plugin_id:
             return
         path = Path(PLUGIN_CONFIG_DIR) / f"{plugin_id}.json"
-        data: dict = {}
+        # 文件不存在时用内存配置兜底，避免只写一个 key 丢默认值
+        data: dict = dict(self.plugin_cfg)
         if path.exists():
             try:
                 loaded = json.loads(path.read_text(encoding="utf-8"))
                 if isinstance(loaded, dict):
                     data = loaded
             except Exception:
-                data = {}
+                pass
         data[key] = value
         tmp = path.with_suffix(path.suffix + f".tmp.{os.getpid()}")
         tmp.write_text(json.dumps(data, ensure_ascii=False, indent=4), encoding="utf-8")
