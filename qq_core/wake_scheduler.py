@@ -15,18 +15,12 @@ import asyncio
 import json
 import os
 import time
-from typing import Optional
 
 from core.logging_manager import get_logger
 from core.chat import KiraMessageEvent, KiraIMMessage, MessageChain
 from core.chat.message_elements import Text
 from core.chat.session import Session, Group, User
-from core.adapter.adapter_info import AdapterInfo
-
-from .event_normalizer import (
-    QQEvent, E_POKE, E_EMOJI_LIKE, E_PROFILE_LIKE_SELF, E_KICKED_SELF, E_TITLE_SELF,
-    E_EMOJI_LIKE_SELF,
-)
+from .event_normalizer import QQEvent, E_EMOJI_LIKE
 
 logger = get_logger("qq_enhance2.wake_scheduler", "cyan")
 

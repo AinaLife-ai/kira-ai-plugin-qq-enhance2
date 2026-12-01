@@ -11,8 +11,6 @@
 
 from __future__ import annotations
 
-import time
-
 try:
     from core.logging_manager import get_logger
     logger = get_logger("qq_enhance2.emoji_rewriter", "cyan")
