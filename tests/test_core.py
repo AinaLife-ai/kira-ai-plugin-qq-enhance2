@@ -439,6 +439,48 @@ class TestEnvRenderer:
         assert "戳了戳" in plain
         assert "的小脑瓜" not in plain
 
+    def test_poke_split_by_action_and_target(self):
+        """动作/后缀不同、或目标不同 → 必须分开，不能强行合并。"""
+        now = int(time.time())
+
+        def ev(a, t, act, suf=""):
+            return QQEvent(
+                eid=f"{a}-{t}-{act}", etype=E_POKE, sid="s", ts=now,
+                actor=a, actor_name=f"名{a}", target=t, target_name=f"名{t}",
+                extra={"raw_action": act, "raw_suffix": suf},
+            )
+
+        # 同一人、同一目标、不同动作 → 两行
+        text = render_env_summary(
+            [ev("1", "9", "揉了揉", "的小脑瓜"), ev("1", "9", "拍了拍")],
+            poke_action_text=True,
+        )
+        assert text.count("揉了揉") == 1 and text.count("拍了拍") == 1
+
+        # 不同人、同一目标、不同动作 → 两行
+        text = render_env_summary(
+            [ev("1", "9", "揉了揉", "的小脑瓜"), ev("2", "9", "拍了拍")],
+            poke_action_text=True,
+        )
+        assert "用户1" in text and "用户2" in text
+        assert text.count("揉了揉") == 1 and text.count("拍了拍") == 1
+
+        # 同一人、不同目标 → 两行
+        text = render_env_summary(
+            [ev("1", "8", "揉了揉"), ev("1", "9", "拍了拍")],
+            poke_action_text=True,
+        )
+        assert "用户8" in text and "用户9" in text
+        assert sum(1 for line in text.splitlines() if line.startswith("·")) == 2
+
+        # 多人、同一目标、同一动作 → 合并成一行
+        text = render_env_summary(
+            [ev("1", "9", "揉了揉"), ev("2", "9", "揉了揉")],
+            poke_action_text=True,
+        )
+        assert text.count("揉了揉") == 1
+        assert "用户1" in text and "用户2" in text
+
     def test_kick_old(self):
         """踢旧淘汰测试。"""
         now = int(time.time())
