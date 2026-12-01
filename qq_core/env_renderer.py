@@ -294,9 +294,10 @@ def _render_type(etype: str, events: list[QQEvent],
                 group_ts[key] = 0
             g[ev.actor] = g.get(ev.actor, 0) + 1
             group_ts[key] = max(group_ts[key], ev.ts)
-            if ev.actor:
+            # 只在有昵称时覆盖：避免同一个人后续事件缺昵称把已解析的名字冲掉
+            if ev.actor and ev.actor_name:
                 actor_names[ev.actor] = ev.actor_name
-            if ev.target:
+            if ev.target and ev.target_name:
                 target_names[ev.target] = ev.target_name
 
         for (target, act, suf), actors in groups.items():

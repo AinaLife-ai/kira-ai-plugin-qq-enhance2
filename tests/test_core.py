@@ -473,6 +473,17 @@ class TestEnvRenderer:
         assert "用户8" in text and "用户9" in text
         assert sum(1 for line in text.splitlines() if line.startswith("·")) == 2
 
+        # 后续事件缺昵称时，不能用空串覆盖已解析的昵称
+        text = render_env_summary(
+            [
+                ev("1", "9", "揉了揉"),
+                QQEvent("e2", E_POKE, "s", now + 1, actor="1", actor_name="",
+                        target="9", target_name="", extra={"raw_action": "揉了揉"}),
+            ],
+            poke_action_text=True,
+        )
+        assert "名1" in text and "名9" in text
+
         # 多人、同一目标、同一动作 → 合并成一行
         text = render_env_summary(
             [ev("1", "9", "揉了揉"), ev("2", "9", "揉了揉")],
