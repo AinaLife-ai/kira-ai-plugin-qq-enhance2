@@ -19,6 +19,7 @@ import contextlib
 import json
 import os
 import time
+import uuid
 from pathlib import Path
 from typing import Optional
 
@@ -27,7 +28,15 @@ from core.chat.message_utils import KiraMessageBatchEvent, KiraMessageEvent
 from core.provider import LLMRequest
 from core.prompt_manager import Prompt
 
-from .qq_core.event_normalizer import normalize_notice, involves_self, E_POKE, E_EMOJI_LIKE, E_BAN, E_UNBAN, E_MEMBER_DECREASE, E_RECALL, E_TITLE, E_CARD, E_ADMIN, E_PROFILE_LIKE_SELF, E_KICKED_SELF, E_TITLE_SELF
+from .qq_core.event_normalizer import QQEvent, normalize_notice, involves_self, E_POKE, E_EMOJI_LIKE, E_BAN, E_UNBAN, E_MEMBER_DECREASE, E_RECALL, E_TITLE, E_CARD, E_ADMIN, E_PROFILE_LIKE_SELF, E_KICKED_SELF, E_TITLE_SELF
+from .qq_core.profile_like_poller import (
+    MIN_POLL_SECONDS,
+    PARSE_OK,
+    PARSE_SWITCH_LIKE_ME,
+    PARSE_UNSUPPORTED,
+    ProfileLikePoller,
+    extract_profile_like_users,
+)
 from .qq_core.event_store import EventStore
 from .qq_core.env_renderer import (render_env_summary, filter_env_events,
                                    prune_expiry_announced)
@@ -122,6 +131,10 @@ class QQEnhance2Plugin(BasePlugin):
         self.wake_profile_like = self.plugin_cfg.get("wake_profile_like", True)
         self.profile_like_dm_only = self.plugin_cfg.get(
             "profile_like_dm_only", False)
+        self.profile_like_poll_seconds = _safe_int(
+            self.plugin_cfg.get("profile_like_poll_seconds"), 15)
+        if 0 < self.profile_like_poll_seconds < MIN_POLL_SECONDS:
+            self.profile_like_poll_seconds = MIN_POLL_SECONDS
         self.wake_title = self.plugin_cfg.get("wake_title", True)
         self.wake_kicked = self.plugin_cfg.get("wake_kicked", True)
         self.wake_member_decrease = self.plugin_cfg.get("wake_member_decrease", True)
@@ -217,6 +230,9 @@ class QQEnhance2Plugin(BasePlugin):
         # 轮询任务 & 事件处理任务（防止 create_task 被 GC）
         self._request_poll_task: Optional[asyncio.Task] = None
         self._request_tasks: set[asyncio.Task] = set()
+        # 资料卡点赞增量轮询（SnowLuma 无点赞实时推送；原生推送到达后自动停用对应适配器）
+        self.profile_like_poller = ProfileLikePoller()
+        self._profile_like_poll_task: Optional[asyncio.Task] = None
         # request 钩子是否已装（按 adapter 名）
         self._request_hooks: dict[str, str] = {}
 
@@ -321,6 +337,16 @@ class QQEnhance2Plugin(BasePlugin):
             if self._request_poll_task is None or self._request_poll_task.done():
                 self._request_poll_task = asyncio.create_task(
                     self._request_poll_loop()
+                )
+
+        if self.wake_profile_like and self.profile_like_poll_seconds > 0:
+            # 重复 initialize（异常热重载）时不要起第二个轮询
+            if (
+                self._profile_like_poll_task is None
+                or self._profile_like_poll_task.done()
+            ):
+                self._profile_like_poll_task = asyncio.create_task(
+                    self._profile_like_poll_loop()
                 )
 
         self._warn_if_no_vlm()
@@ -812,6 +838,14 @@ class QQEnhance2Plugin(BasePlugin):
             self.emoji_rewriter.clear()
         if self.name_resolver:
             self.name_resolver.clear()
+        # 资料卡点赞轮询：先停任务并清内存状态
+        if self._profile_like_poll_task:
+            self._profile_like_poll_task.cancel()
+            with contextlib.suppress(asyncio.CancelledError, Exception):
+                await self._profile_like_poll_task
+            self._profile_like_poll_task = None
+        if self.profile_like_poller:
+            self.profile_like_poller.clear()
         # 请求中心：先停轮询，再反注册事件处理器、落盘
         if self._request_poll_task:
             self._request_poll_task.cancel()
@@ -1019,35 +1053,13 @@ class QQEnhance2Plugin(BasePlugin):
 
         # 唤醒级事件处理
         if qq_event.etype == E_PROFILE_LIKE_SELF:
-            # 资料卡点赞：协议端不给 group_id，框架会建出 qq:dm:None 的幽灵会话 →
-            # 这里换成"用户最后活跃的会话"（群/私聊一起比），bot 的回复才有人看得到
-            logger.info(
-                f"[QQ增强2] 收到资料卡点赞: adapter={adapter_name} "
-                f"operator={qq_event.actor or '(空)'} times={qq_event.extra.get('times')} "
-                f"框架会话={sid}"
+            await self._dispatch_profile_like(
+                adapter_name,
+                qq_event,
+                raw=raw,
+                framework_sid=sid,
+                source="push",
             )
-            if not qq_event.actor:
-                # 只有昵称、没有 QQ 也跳过：无法确认是谁，发"有人"只会混淆。
-                logger.warning(
-                    f"[QQ增强2] 资料卡点赞缺少点赞者QQ，跳过唤醒: "
-                    f"adapter={adapter_name} nick={qq_event.actor_name or '(空)'} "
-                    f"times={qq_event.extra.get('times')} 框架会话={sid}")
-                return
-            raw_actor = qq_event.actor
-            qq_event.actor = _valid_qq(raw_actor)
-            if not qq_event.actor:
-                logger.warning(
-                    f"[QQ增强2] 资料卡点赞QQ无效({raw_actor!r})，跳过唤醒: "
-                    f"adapter={adapter_name} nick={qq_event.actor_name or '(空)'} "
-                    f"times={qq_event.extra.get('times')} 框架会话={sid}")
-                return
-            qq_event.sid = self._resolve_like_sid(adapter_name, raw, qq_event.actor)
-            if not _valid_target_sid(qq_event.sid):
-                logger.warning(
-                    f"[QQ增强2] 资料卡点赞没有可用会话，跳过: "
-                    f"adapter={adapter_name} operator={qq_event.actor or '(空)'} sid={qq_event.sid}")
-                return
-            await self.wake_scheduler.on_profile_like(qq_event)
             return
 
         if qq_event.etype == E_KICKED_SELF:
@@ -1486,6 +1498,221 @@ class QQEnhance2Plugin(BasePlugin):
         )
         lines.append("可用 qq_request 查看或处理。")
         return "\n".join(lines)
+
+    # ---------- 资料卡点赞统一分发与增量轮询 ----------
+
+    async def _dispatch_profile_like(
+        self,
+        adapter_name: str,
+        qq_event: QQEvent,
+        *,
+        raw: Optional[dict] = None,
+        framework_sid: str = "",
+        source: str = "push",
+    ) -> bool:
+        """统一处理资料卡点赞唤醒（实时推送与增量轮询共用同一条下游管线）。"""
+        if not self.wake_scheduler:
+            return False
+
+        times = max(1, _safe_int(qq_event.extra.get("times"), 1))
+        if source == "push":
+            logger.info(
+                f"[QQ增强2] 收到资料卡点赞: adapter={adapter_name} "
+                f"operator={qq_event.actor or '(空)'} times={times} "
+                f"框架会话={framework_sid}"
+            )
+        else:
+            logger.info(
+                f"[QQ增强2] 轮询感知到资料卡点赞: adapter={adapter_name} "
+                f"operator={qq_event.actor or '(空)'} times={times}"
+            )
+
+        if not qq_event.actor:
+            # 只有昵称、没有 QQ 也跳过：无法确认是谁，发"有人"只会混淆。
+            logger.warning(
+                f"[QQ增强2] 资料卡点赞缺少点赞者QQ，跳过唤醒: "
+                f"adapter={adapter_name} nick={qq_event.actor_name or '(空)'} "
+                f"times={times} 框架会话={framework_sid}"
+            )
+            return False
+
+        raw_actor = qq_event.actor
+        qq_event.actor = _valid_qq(raw_actor)
+        if not qq_event.actor:
+            logger.warning(
+                f"[QQ增强2] 资料卡点赞QQ无效({raw_actor!r})，跳过唤醒: "
+                f"adapter={adapter_name} nick={qq_event.actor_name or '(空)'} "
+                f"times={times} 框架会话={framework_sid}"
+            )
+            return False
+
+        # 原生推送到达：立刻停用该适配器的轮询（零冗余），并扣减首笔抢先轮询额度
+        if source == "push" and self.profile_like_poller is not None:
+            was_polling = self.profile_like_poller.is_polling_active(adapter_name)
+            effective = self.profile_like_poller.record_push(
+                adapter_name, qq_event.actor, times,
+            )
+            if was_polling:
+                logger.info(
+                    f"[QQ增强2] 检测到 {adapter_name} 支持原生资料卡点赞推送，"
+                    "已自动停用该适配器的点赞轮询"
+                )
+            if effective <= 0:
+                if self.debug_log:
+                    logger.info(
+                        f"[QQ增强2] 资料卡点赞已被轮询抢先感知，跳过重复唤醒: "
+                        f"adapter={adapter_name} operator={qq_event.actor} times={times}"
+                    )
+                return False
+            qq_event.extra["times"] = effective
+
+        # 资料卡点赞：协议端不给 group_id，框架会建出 qq:dm:None 的幽灵会话 →
+        # 这里换成"用户最后活跃的会话"（群/私聊一起比），bot 的回复才有人看得到
+        qq_event.sid = self._resolve_like_sid(adapter_name, raw or {}, qq_event.actor)
+        if not _valid_target_sid(qq_event.sid):
+            logger.warning(
+                f"[QQ增强2] 资料卡点赞没有可用会话，跳过: "
+                f"adapter={adapter_name} operator={qq_event.actor or '(空)'} sid={qq_event.sid}"
+            )
+            return False
+
+        # 轮询路径补全缺失昵称（get_profile_like 通常自带 nick，缺了才查 NameResolver）
+        if not qq_event.actor_name and self.name_resolver and self.resolve_nickname:
+            try:
+                cur_adapter, _ = self._resolve_adapter(adapter_name)
+                parts = qq_event.sid.split(":")
+                gid_for_name = parts[2] if len(parts) == 3 and parts[1] == "gm" else ""
+                qq_event.actor_name = await self.name_resolver.resolve(
+                    cur_adapter, adapter_name, gid_for_name, qq_event.actor,
+                )
+            except Exception as e:
+                logger.debug(f"[QQ增强2] 轮询点赞补昵称失败: {type(e).__name__}: {e}")
+
+        await self.wake_scheduler.on_profile_like(qq_event)
+        return True
+
+    async def _profile_like_poll_loop(self) -> None:
+        await asyncio.sleep(3)
+        while True:
+            try:
+                sleep_sec = await self._scan_profile_likes()
+            except asyncio.CancelledError:
+                raise
+            except Exception as e:
+                logger.debug(f"[QQ增强2] 资料卡点赞轮询异常: {type(e).__name__}: {e}")
+                sleep_sec = max(float(MIN_POLL_SECONDS), float(self.profile_like_poll_seconds))
+            await asyncio.sleep(sleep_sec)
+
+    async def _scan_profile_likes(self, *, force: bool = False) -> float:
+        """增量轮询资料卡点赞：首轮静默基线，之后仅对新增点赞走统一唤醒管线。"""
+        base_interval = max(float(MIN_POLL_SECONDS), float(self.profile_like_poll_seconds))
+        if not self.wake_profile_like or self.profile_like_poll_seconds <= 0:
+            return max(30.0, base_interval)
+        self._refresh_adapters()
+        active_names = list(self._adapters.keys())
+        now_mono = time.monotonic()
+        for name, (adapter, sid_self) in list(self._adapters.items()):
+            bot = getattr(adapter, "bot", None)
+            if bot is None:
+                continue
+            self.profile_like_poller.sync_bot_instance(name, bot)
+            if force:
+                if not self.profile_like_poller.is_polling_active(name):
+                    continue
+            elif not self.profile_like_poller.should_poll(name, now_mono=now_mono):
+                continue
+            effective_self_id = str(sid_self or getattr(bot, "self_id", "") or "")
+            await self._poll_one_adapter_profile_like(
+                name, adapter, effective_self_id, base_interval,
+            )
+        return self.profile_like_poller.next_sleep_seconds(
+            active_names, base_interval, now_mono=time.monotonic(),
+        )
+
+    async def _poll_one_adapter_profile_like(
+        self,
+        adapter_name: str,
+        adapter,
+        self_id: str,
+        base_interval: float,
+    ) -> int:
+        """单适配器单次点赞轮询，返回本次分发的新增用户条数。"""
+        bot = getattr(adapter, "bot", None)
+        if bot is None:
+            return 0
+        action = self.profile_like_poller.action_for(adapter_name)
+        params = {"start": 0, "count": 20}
+        try:
+            resp = await asyncio.wait_for(
+                bot.send_action(action, params),
+                timeout=8.0,
+            )
+        except Exception as e:
+            delay = self.profile_like_poller.record_failure(adapter_name, base_interval)
+            logger.debug(
+                f"[QQ增强2] {action} 失败（{adapter_name}），{delay:.1f}s 后重试: "
+                f"{type(e).__name__}: {e}"
+            )
+            return 0
+
+        parsed = extract_profile_like_users(resp, action_name=action)
+
+        # LLOneBot 兼容：get_profile_like 返回 users 且无 voteInfo（是 bot 赞了谁），
+        # 自动切换并锁定到 get_profile_like_me（谁赞了 bot）后立即补查一次。
+        if parsed.status == PARSE_SWITCH_LIKE_ME:
+            if self.profile_like_poller.switch_to_like_me(adapter_name):
+                logger.info(
+                    f"[QQ增强2] 检测到 {adapter_name} 为 LLOneBot 点赞接口格式，"
+                    "已自动切换至 get_profile_like_me"
+                )
+                try:
+                    resp = await asyncio.wait_for(
+                        bot.send_action("get_profile_like_me", params),
+                        timeout=8.0,
+                    )
+                except Exception as e:
+                    delay = self.profile_like_poller.record_failure(adapter_name, base_interval)
+                    logger.debug(
+                        f"[QQ增强2] get_profile_like_me 失败（{adapter_name}），"
+                        f"{delay:.1f}s 后重试: {type(e).__name__}: {e}"
+                    )
+                    return 0
+                parsed = extract_profile_like_users(resp, action_name="get_profile_like_me")
+
+        if parsed.status == PARSE_UNSUPPORTED:
+            self.profile_like_poller.mark_unsupported(adapter_name)
+            logger.info(
+                f"[QQ增强2] 适配器 {adapter_name} 不支持 {action}（{parsed.reason}），"
+                "已停用该适配器的点赞轮询"
+            )
+            return 0
+
+        if parsed.status != PARSE_OK:
+            delay = self.profile_like_poller.record_failure(adapter_name, base_interval)
+            logger.debug(
+                f"[QQ增强2] {action} 响应异常（{adapter_name}: {parsed.reason}），"
+                f"{delay:.1f}s 后重试"
+            )
+            return 0
+
+        self.profile_like_poller.record_success(adapter_name, base_interval)
+        deltas = self.profile_like_poller.process_poll(
+            adapter_name, parsed.users, self_id=self_id,
+        )
+        dispatched = 0
+        for d in deltas:
+            ev = QQEvent(
+                eid=uuid.uuid4().hex,
+                etype=E_PROFILE_LIKE_SELF,
+                sid="",
+                ts=d.latest_time or int(time.time()),
+                actor=d.uin,
+                actor_name=d.nick,
+                extra={"times": d.times, "source": "poll"},
+            )
+            if await self._dispatch_profile_like(adapter_name, ev, source="poll"):
+                dispatched += 1
+        return dispatched
 
     # ---------- 轮询（SnowLuma 没有"加群申请"事件，必须靠它） ----------
 
