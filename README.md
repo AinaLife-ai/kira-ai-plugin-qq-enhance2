@@ -26,7 +26,7 @@
 >   因为这时通知是唯一的信息来源。
 
 - **被贴表情**：自己的消息被贴表情时立即唤醒（trigger 进批次合并）。
-- **资料卡被赞**：资料卡被点赞时唤醒（同用户 10 秒内合并防抖，可配）。
+- **资料卡被赞**：资料卡被点赞时唤醒（同用户 10 秒内合并防抖，可配）；SnowLuma 无点赞实时推送时自动通过增量轮询感知，NapCat 等原生推送协议端在收到首次推送后自动停用轮询。
 - **头衔授予**：自己被封头衔时立即唤醒。
 - **被移出群**：自己被移出群聊时立即唤醒。
 
@@ -51,7 +51,7 @@
 
 ## 配置
 
-详见 `schema.json`（58 个配置键）。完整列表：
+详见 `schema.json`（59 个配置键）。完整列表：
 
 ### 感知层（他人事件）
 
@@ -79,6 +79,7 @@
 | `wake_others_emoji_cooldown` | 20 | 他人消息被贴表情唤醒冷却（秒） |
 | `wake_profile_like` | true | 资料卡被赞→唤醒 |
 | `profile_like_dm_only` | false | 资料卡点赞唤醒发到哪：**关（默认）=最近互动会话**（群/私聊按时间比）；开=只发与该用户的私聊（bot 非好友时可能发送失败） |
+| `profile_like_poll_seconds` | 15 | 资料卡点赞增量轮询间隔（秒），0=关闭，非 0 最低 5 秒；SnowLuma 自动感知点赞，NapCat 等支持原生推送的协议端收到首次推送后自动停用该适配器轮询 |
 | `wake_title` | true | 头衔授予→唤醒 |
 | `wake_kicked` | true | 被移出群→唤醒 |
 | `wake_member_decrease` | true | 其他人退群/被踢→唤醒（notice，与入群同款） |
@@ -213,6 +214,23 @@
   （每会话最多 20 条事件，30 秒落盘一次，24 小时 TTL）。
 
 ## 更新日志
+
+<details>
+<summary><b>v1.3.5</b>（2026-12-12）— 资料卡点赞增量轮询兼容（SnowLuma 1.14 / 2.x 自动感知，三家协议端安全防重）</summary>
+
+### ✨ 新功能
+- **SnowLuma 资料卡点赞自动感知**：SnowLuma（1.14.x / 2.x）未挂 NTQQ 系统灰条回调、不会下发 `notify/profile_like` 推送；新增纯内存增量轮询状态机 `qq_core/profile_like_poller.py`，定期查询 `get_profile_like({"start": 0, "count": 20})` 精确计算每位用户的增量赞数（支持连续追加点赞、跨天计数重置与新点赞者识别），下游与原生推送共用同一条会话路由、昵称补全与合并防抖管线。
+- **新增配置 `profile_like_poll_seconds`**（默认 `15` 秒，0=关闭，非 0 最低 `5` 秒）：默认与 SnowLuma 内置轮询节奏对齐，兼顾实时性与风控安全。
+
+### 🔌 三家协议端兼容与零冗余
+- **原生推送自动停用**：NapCat / LLOneBot（或未来支持推送的 SnowLuma）一旦收到原生 `notify/profile_like` 推送，立即停用该适配器的轮询，不留低频兜底、零多余请求；并在首笔临界窗口内做双向去重，绝不重复唤醒。
+- **LLOneBot 自动避坑**：LLOneBot 的 `get_profile_like` 返回的是 `favoriteInfo`（bot 赞了谁），插件只接受 `voteInfo.userInfos`；检测到 `users` 无 `voteInfo` 时自动切换并锁定到 `get_profile_like_me`，绝不把 bot 自己赞别人误报成被赞。
+- **防风控与稳健性**：首轮仅静默建立基线不误报历史旧赞；带 ±10% 随机抖动；单次超时 8 秒；失败按 2×→4× 退避（上限 60 秒）并在恢复后立即复位；多适配器互相独立。
+
+### ✅ 验证
+新增 `tests/test_profile_like_poller.py`（全路径单测 + 端到端集成测试），pytest / 前后端一致性 / 全量审计全绿。
+
+</details>
 
 <details>
 <summary><b>v1.3.4</b>（2026-12-02）— 修正「群成员邀请他人入群」被当成「邀请 bot 入群」</summary>
