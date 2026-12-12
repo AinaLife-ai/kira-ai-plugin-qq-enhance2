@@ -727,3 +727,127 @@ def test_plugin_poll_missing_nick_resolves_and_respects_dm_only():
             await plugin.terminate()
 
     asyncio.run(run())
+
+
+def test_plugin_hot_disable_reenable_and_ws_hot_recovery():
+    """热停用/热恢复适配器、WS 断线快速跳过、重连收到消息后立即热恢复，普通报错不破坏退避。"""
+    PluginCls = _load_plugin_class()
+
+    async def run():
+        now_i = int(time.time())
+        users = [{"uin": 769690776, "nick": "周武", "count": 10, "latestTime": now_i - 60}]
+
+        async def responder(action, params):
+            return {"status": "ok", "retcode": 0, "data": {"voteInfo": {"userInfos": list(users)}}}
+
+        ada = _FakeAdapter("snow", "3436698519", responder)
+        # 模拟真实 NapCatWebSocketClient 的 websocket / login_success_event / shutdown_event
+        ada.bot.websocket = object()
+        ada.bot.login_success_event = asyncio.Event()
+        ada.bot.login_success_event.set()
+        ada.bot.shutdown_event = asyncio.Event()
+
+        with tempfile.TemporaryDirectory(prefix="qqe2_hot_rec_") as td:
+            ctx = _FakeCtx({"snow": ada}, td)
+            plugin = PluginCls(ctx, {"profile_like_poll_seconds": 15, "request_poll_seconds": 0})
+            await plugin.initialize()
+            captured = []
+
+            async def capture_like(ev):
+                captured.append(ev)
+
+            plugin.wake_scheduler.on_profile_like = capture_like
+
+            # 1. 建基线
+            await plugin._scan_profile_likes(force=True)
+            assert len(ada.bot.calls) == 1
+            assert captured == []
+
+            # 2. 模拟 SnowLuma WS 断线（websocket=None）→ 快速跳过不发 send_action，记为 disconnect
+            ada.bot.websocket = None
+            await plugin._scan_profile_likes(force=True)
+            assert len(ada.bot.calls) == 1  # 未盲目调用 send_action
+            st = plugin.profile_like_poller._states["snow"]
+            assert st.fail_count == 1
+            assert st.last_fail_was_disconnect is True
+
+            # 3. SnowLuma 重连并收到任意消息 → 立刻唤醒热恢复，且期间新增点赞被抓到
+            ada.bot.websocket = object()
+            users[0]["count"] = 14
+            users[0]["latestTime"] = int(time.time()) + 5
+            plugin._notify_profile_like_adapter_activity("snow")
+            assert plugin._profile_like_wake_event.is_set() is True
+            assert st.last_fail_was_disconnect is False
+            assert st.next_due == 0.0
+            # 非 force 扫描也应立即执行（因为 next_due 已归零）
+            await plugin._scan_profile_likes(force=False)
+            assert len(ada.bot.calls) == 2
+            assert st.fail_count == 0
+            assert len(captured) == 1
+            assert captured[0].extra["times"] == 4
+
+            # 4. 普通接口异常（非断线）→ 收到消息绝不打破指数退避（防忙循环）
+            plugin.profile_like_poller.record_failure("snow", 15, is_disconnect=False, now_mono=1000.0)
+            plugin._profile_like_wake_event.clear()
+            plugin._notify_profile_like_adapter_activity("snow")
+            assert plugin._profile_like_wake_event.is_set() is False
+
+            # 5. 热停用适配器（WebUI 关闭该适配器）→ 清理状态，0 次多余调用
+            ctx._adapters.clear()
+            await plugin._scan_profile_likes(force=True)
+            assert "snow" not in plugin._adapters
+            assert "snow" not in plugin.profile_like_poller._states
+
+            # 6. 热重新启用适配器（新实例）→ 晚绑定唤醒、静默重建基线、随后感知新赞
+            ada2 = _FakeAdapter("snow", "3436698519", responder)
+            ctx._adapters["snow"] = ada2
+            plugin._notify_profile_like_adapter_activity("snow")
+            assert plugin._profile_like_wake_event.is_set() is True
+            await plugin._scan_profile_likes(force=False)
+            assert len(ada2.bot.calls) == 1
+            assert len(captured) == 1  # 重启基线静默，不重报旧赞
+            users[0]["count"] = 16
+            users[0]["latestTime"] = int(time.time()) + 10
+            await plugin._scan_profile_likes(force=True)
+            assert len(captured) == 2
+            assert captured[1].extra["times"] == 2
+
+            await plugin.terminate()
+
+    asyncio.run(run())
+
+
+def test_plugin_hot_config_reload_and_expired_credits_pruned():
+    """热更改配置（重启重载 15→5→0→15）无残留任务；过期轮询去重额度在无新赞时也能回收。"""
+    PluginCls = _load_plugin_class()
+
+    async def run():
+        with tempfile.TemporaryDirectory(prefix="qqe2_hot_cfg_") as td:
+            ctx = _FakeCtx({}, td)
+
+            # 15s → 重载到 5s → 重载到 0（关闭）→ 重载回 15s
+            for poll_sec, expect_task in [(15, True), (5, True), (0, False), (15, True)]:
+                p = PluginCls(ctx, {"profile_like_poll_seconds": poll_sec, "request_poll_seconds": 0})
+                await p.initialize()
+                t = p._profile_like_poll_task
+                if expect_task:
+                    assert t is not None and not t.done()
+                else:
+                    assert t is None
+                await p.terminate()
+                assert p._profile_like_poll_task is None
+                if t is not None:
+                    assert t.done()
+
+        # 过期 poll_credits 回收测试
+        poller = ProfileLikePoller()
+        t0 = 1_700_000_000.0
+        poller.process_poll("qq", [LikeUser("1001", "张三", 10, int(t0 - 60))], now=t0)
+        deltas = poller.process_poll("qq", [LikeUser("1001", "张三", 15, int(t0 + 15))], now=t0 + 15)
+        assert len(deltas) == 1
+        assert "1001" in poller._states["qq"].poll_credits
+        # 30 秒后无新赞轮询一次 → 过期额度被自动清理
+        assert poller.process_poll("qq", [LikeUser("1001", "张三", 15, int(t0 + 15))], now=t0 + 45) == []
+        assert poller._states["qq"].poll_credits == {}
+
+    asyncio.run(run())

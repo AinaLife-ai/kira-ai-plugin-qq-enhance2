@@ -66,6 +66,7 @@ from .tools.qq_request import QQRequestTool
 from .qq_core.fmt import safe_int as _safe_int, safe_float as _safe_float
 
 _INVALID_IDS = frozenset({"", "0", "none", "null"})
+_UNSET = object()
 
 
 def _valid_qq(value) -> str:
@@ -233,6 +234,7 @@ class QQEnhance2Plugin(BasePlugin):
         # 资料卡点赞增量轮询（SnowLuma 无点赞实时推送；原生推送到达后自动停用对应适配器）
         self.profile_like_poller = ProfileLikePoller()
         self._profile_like_poll_task: Optional[asyncio.Task] = None
+        self._profile_like_wake_event: Optional[asyncio.Event] = None
         # request 钩子是否已装（按 adapter 名）
         self._request_hooks: dict[str, str] = {}
 
@@ -345,6 +347,7 @@ class QQEnhance2Plugin(BasePlugin):
                 self._profile_like_poll_task is None
                 or self._profile_like_poll_task.done()
             ):
+                self._profile_like_wake_event = asyncio.Event()
                 self._profile_like_poll_task = asyncio.create_task(
                     self._profile_like_poll_loop()
                 )
@@ -844,6 +847,7 @@ class QQEnhance2Plugin(BasePlugin):
             with contextlib.suppress(asyncio.CancelledError, Exception):
                 await self._profile_like_poll_task
             self._profile_like_poll_task = None
+        self._profile_like_wake_event = None
         if self.profile_like_poller:
             self.profile_like_poller.clear()
         # 请求中心：先停轮询，再反注册事件处理器、落盘
@@ -883,6 +887,8 @@ class QQEnhance2Plugin(BasePlugin):
         # 晚绑定适配器：每条消息都幂等地确认一次 request 钩子（命中即返回，成本≈0）
         try:
             _an_hook = str(getattr(event.adapter, "name", "") or "")
+            if _an_hook:
+                self._notify_profile_like_adapter_activity(_an_hook)
             if _an_hook and self._request_event_enabled():
                 _ada_hook, _ = self._resolve_adapter(_an_hook)
                 self._ensure_request_hook(_an_hook, getattr(_ada_hook, "bot", None))
@@ -1552,7 +1558,7 @@ class QQEnhance2Plugin(BasePlugin):
             effective = self.profile_like_poller.record_push(
                 adapter_name, qq_event.actor, times,
             )
-            if was_polling:
+            if was_polling and self.wake_profile_like and self.profile_like_poll_seconds > 0:
                 logger.info(
                     f"[QQ增强2] 检测到 {adapter_name} 支持原生资料卡点赞推送，"
                     "已自动停用该适配器的点赞轮询"
@@ -1565,6 +1571,8 @@ class QQEnhance2Plugin(BasePlugin):
                     )
                 return False
             qq_event.extra["times"] = effective
+        else:
+            qq_event.extra["times"] = times
 
         # 资料卡点赞：协议端不给 group_id，框架会建出 qq:dm:None 的幽灵会话 →
         # 这里换成"用户最后活跃的会话"（群/私聊一起比），bot 的回复才有人看得到
@@ -1591,9 +1599,69 @@ class QQEnhance2Plugin(BasePlugin):
         await self.wake_scheduler.on_profile_like(qq_event)
         return True
 
+    def _notify_profile_like_adapter_activity(self, adapter_name: str) -> None:
+        """适配器有消息到达时触发 O(1) 热恢复（晚绑定新号或 WS 重连后立刻恢复轮询）。"""
+        if (
+            not self.wake_profile_like
+            or self.profile_like_poll_seconds <= 0
+            or self.profile_like_poller is None
+            or self._profile_like_wake_event is None
+        ):
+            return
+        if self.profile_like_poller.note_adapter_activity(adapter_name):
+            self._profile_like_wake_event.set()
+
+    def _live_qq_adapters_for_poll(self) -> dict[str, tuple]:
+        """获取当前存活的 QQ 适配器快照；若框架已停用某适配器则同步清理。"""
+        mgr = getattr(self.ctx, "adapter_mgr", None)
+        has_authoritative = mgr is not None and callable(getattr(mgr, "get_adapters", None))
+        if has_authoritative:
+            live: dict[str, tuple] = {}
+            for ada, info in self._iter_qq_adapters():
+                name = (
+                    getattr(info, "name", None)
+                    or getattr(ada, "name", None)
+                    or getattr(info, "adapter_id", None)
+                    or ""
+                )
+                if not name:
+                    continue
+                cfg = getattr(ada, "config", None) or getattr(info, "config", None) or {}
+                live[name] = (ada, self._extract_self_id(ada, info, cfg))
+            # 同步更新 _adapters（清除框架已停用/删除的旧实例）
+            for stale in [k for k in list(self._adapters.keys()) if k not in live]:
+                self._adapters.pop(stale, None)
+            self._adapters.update(live)
+            if self.profile_like_poller is not None:
+                self.profile_like_poller.prune_adapters(live.keys())
+            return live
+        self._refresh_adapters()
+        return dict(self._adapters)
+
+    @staticmethod
+    def _bot_ws_disconnected(bot) -> bool:
+        """快速判断真实 OneBot WS 客户端是否尚未连接/已关闭（避免无意义等满超时）。"""
+        ws = getattr(bot, "websocket", _UNSET)
+        if ws is not _UNSET and ws is None:
+            return True
+        sd = getattr(bot, "shutdown_event", None)
+        if sd is not None and callable(getattr(sd, "is_set", None)) and sd.is_set():
+            return True
+        login_ev = getattr(bot, "login_success_event", None)
+        if login_ev is not None and callable(getattr(login_ev, "is_set", None)) and not login_ev.is_set():
+            return True
+        return False
+
     async def _profile_like_poll_loop(self) -> None:
-        await asyncio.sleep(3)
+        wake_ev = self._profile_like_wake_event
+        if wake_ev is not None:
+            with contextlib.suppress(asyncio.TimeoutError):
+                await asyncio.wait_for(wake_ev.wait(), timeout=3.0)
+        else:
+            await asyncio.sleep(3.0)
         while True:
+            if wake_ev is not None:
+                wake_ev.clear()
             try:
                 sleep_sec = await self._scan_profile_likes()
             except asyncio.CancelledError:
@@ -1601,17 +1669,21 @@ class QQEnhance2Plugin(BasePlugin):
             except Exception as e:
                 logger.debug(f"[QQ增强2] 资料卡点赞轮询异常: {type(e).__name__}: {e}")
                 sleep_sec = max(float(MIN_POLL_SECONDS), float(self.profile_like_poll_seconds))
-            await asyncio.sleep(sleep_sec)
+            if wake_ev is not None:
+                with contextlib.suppress(asyncio.TimeoutError):
+                    await asyncio.wait_for(wake_ev.wait(), timeout=sleep_sec)
+            else:
+                await asyncio.sleep(sleep_sec)
 
     async def _scan_profile_likes(self, *, force: bool = False) -> float:
         """增量轮询资料卡点赞：首轮静默基线，之后仅对新增点赞走统一唤醒管线。"""
         base_interval = max(float(MIN_POLL_SECONDS), float(self.profile_like_poll_seconds))
         if not self.wake_profile_like or self.profile_like_poll_seconds <= 0:
             return max(30.0, base_interval)
-        self._refresh_adapters()
-        active_names = list(self._adapters.keys())
+        live_adapters = self._live_qq_adapters_for_poll()
+        active_names = list(live_adapters.keys())
         now_mono = time.monotonic()
-        for name, (adapter, sid_self) in list(self._adapters.items()):
+        for name, (adapter, sid_self) in list(live_adapters.items()):
             bot = getattr(adapter, "bot", None)
             if bot is None:
                 continue
@@ -1640,6 +1712,15 @@ class QQEnhance2Plugin(BasePlugin):
         bot = getattr(adapter, "bot", None)
         if bot is None:
             return 0
+        if self._bot_ws_disconnected(bot):
+            delay = self.profile_like_poller.record_failure(
+                adapter_name, base_interval, is_disconnect=True,
+            )
+            logger.debug(
+                f"[QQ增强2] 适配器 {adapter_name} WebSocket 未就绪，"
+                f"{delay:.1f}s 后重试点赞轮询"
+            )
+            return 0
         action = self.profile_like_poller.action_for(adapter_name)
         params = {"start": 0, "count": 20}
         try:
@@ -1648,7 +1729,10 @@ class QQEnhance2Plugin(BasePlugin):
                 timeout=8.0,
             )
         except Exception as e:
-            delay = self.profile_like_poller.record_failure(adapter_name, base_interval)
+            is_disc = isinstance(e, (ConnectionError, OSError))
+            delay = self.profile_like_poller.record_failure(
+                adapter_name, base_interval, is_disconnect=is_disc,
+            )
             logger.debug(
                 f"[QQ增强2] {action} 失败（{adapter_name}），{delay:.1f}s 后重试: "
                 f"{type(e).__name__}: {e}"
@@ -1671,7 +1755,10 @@ class QQEnhance2Plugin(BasePlugin):
                         timeout=8.0,
                     )
                 except Exception as e:
-                    delay = self.profile_like_poller.record_failure(adapter_name, base_interval)
+                    is_disc = isinstance(e, (ConnectionError, OSError))
+                    delay = self.profile_like_poller.record_failure(
+                        adapter_name, base_interval, is_disconnect=is_disc,
+                    )
                     logger.debug(
                         f"[QQ增强2] get_profile_like_me 失败（{adapter_name}），"
                         f"{delay:.1f}s 后重试: {type(e).__name__}: {e}"
@@ -1688,7 +1775,9 @@ class QQEnhance2Plugin(BasePlugin):
             return 0
 
         if parsed.status != PARSE_OK:
-            delay = self.profile_like_poller.record_failure(adapter_name, base_interval)
+            delay = self.profile_like_poller.record_failure(
+                adapter_name, base_interval, is_disconnect=False,
+            )
             logger.debug(
                 f"[QQ增强2] {action} 响应异常（{adapter_name}: {parsed.reason}），"
                 f"{delay:.1f}s 后重试"

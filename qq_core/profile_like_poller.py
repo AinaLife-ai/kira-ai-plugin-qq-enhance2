@@ -230,6 +230,7 @@ class _AdapterState:
     baseline_started_at: float = 0.0
     seen: dict[str, tuple[int, int]] = field(default_factory=dict)  # uin -> (count, latest_time)
     fail_count: int = 0
+    last_fail_was_disconnect: bool = False
     next_due: float = 0.0
     bot_id: int | None = None
     # 轮询刚上报过的短窗额度：uin -> [(times, wall_ts), ...]
@@ -260,6 +261,36 @@ class ProfileLikePoller:
 
     def clear(self) -> None:
         self._states.clear()
+
+    def prune_adapters(self, active_names) -> list[str]:
+        """清理已在框架中停用/移除的适配器状态，防止对已停用适配器持续轮询或残留内存。"""
+        live = set(active_names)
+        removed = [name for name in list(self._states.keys()) if name not in live]
+        for name in removed:
+            self._states.pop(name, None)
+        return removed
+
+    def note_adapter_activity(self, adapter_name: str) -> bool:
+        """收到某适配器的任意 QQ 消息/事件时做 O(1) 热恢复判定。
+
+        仅在两种情况下请求立即唤醒轮询协程：
+        1. 晚绑定新适配器首次出现（尚未建基线）；
+        2. 该适配器上次失败是 WS 断线（`last_fail_was_disconnect=True`），
+           现在收到消息证明链路已恢复，清除断线标记并立刻重测（避免空等退避窗口）。
+        普通接口错误不会触发本路径，绝不会破坏指数退避或造成忙循环。
+        """
+        if not adapter_name:
+            return False
+        st = self._states.get(adapter_name)
+        if st is None:
+            return True
+        if st.has_native_push or st.unsupported:
+            return False
+        if st.last_fail_was_disconnect:
+            st.last_fail_was_disconnect = False
+            st.next_due = 0.0
+            return True
+        return False
 
     def sync_bot_instance(self, adapter_name: str, bot: Any) -> bool:
         """检测适配器 bot 实例是否被重建（如 WebUI 重建/切换协议端）。
@@ -321,6 +352,7 @@ class ProfileLikePoller:
         """轮询成功：重置失败计数并安排下一次带抖动的时间。"""
         st = self._state(adapter_name)
         st.fail_count = 0
+        st.last_fail_was_disconnect = False
         now_m = time.monotonic() if now_mono is None else float(now_mono)
         delay = compute_next_delay(
             base_interval, 0, jitter_ratio=self._jitter_ratio, rng=self._rng
@@ -333,11 +365,13 @@ class ProfileLikePoller:
         adapter_name: str,
         base_interval: float,
         *,
+        is_disconnect: bool = False,
         now_mono: float | None = None,
     ) -> float:
         """轮询失败：递增退避计数并计算下一次等待秒数。"""
         st = self._state(adapter_name)
         st.fail_count += 1
+        st.last_fail_was_disconnect = bool(is_disconnect)
         now_m = time.monotonic() if now_mono is None else float(now_mono)
         delay = compute_next_delay(
             base_interval,
@@ -491,11 +525,12 @@ class ProfileLikePoller:
                     deltas.append(LikeDelta(uid, u.nick, delta, u.latest_time))
 
         self._prune_seen(st)
+        if st.poll_credits:
+            self._prune_poll_credits(st, now_ts)
 
         # 记录短窗轮询额度（用于轮询抢先一步、原生推送紧随其后的首笔去重）
         if deltas:
             deltas.sort(key=lambda d: (d.latest_time, d.uin))
-            self._prune_poll_credits(st, now_ts)
             for d in deltas:
                 st.poll_credits.setdefault(d.uin, []).append((d.times, now_ts))
 
